@@ -37,8 +37,10 @@ os.makedirs(IMAGE_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(SCREENSHOT_DIR, exist_ok=True)
 
-GOOGLE_SCOPES = ["https://www.googleapis.com/auth/spreadsheets",
-                 "https://www.googleapis.com/auth/drive"]
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
 
 SPREADSHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
 WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzw8urLAI5RJNHsixvaQfRwKe-LBD2OwhXZJh8QBZkcPBZ8Y__5tcE6M7fnywm3N5NsMg/exec"
@@ -57,56 +59,87 @@ CITIES = [
 LAYERS = [
     {"name": "Snow", "value": "prob_sn", "prefix": "snow"},
     {"name": "Ice", "value": "prob_ice", "prefix": "ice"},
-    {"name": "PQPF", "value": "pqpf", "prefix": "pqpf"}
+    {"name": "PQPF", "value": "pqpf", "prefix": "pqpf"},
 ]
 SCENARIOS = ["low_end", "p25", "p50", "p75", "high_end", "expected"]
 EXCEEDANCE_VALUES = ["0p10", "1p00", "2p00", "4p00", "6p00", "8p00", "12p0", "18p0"]
+
+SENDER_EMAIL = os.getenv("EMAIL_USER")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASS")
+RECIPIENT_EMAIL = os.getenv("EMAIL_RECIPIENT")
 
 # -----------------------------
 # HELPER FUNCTIONS
 # -----------------------------
 
 def log_live(message, log_filename):
-    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{timestamp} - {message}"
     print(line)
     with open(log_filename, "a") as log_file:
         log_file.write(line + "\n")
 
-SENDER_EMAIL = os.getenv("EMAIL_USER")
-EMAIL_PASSWORD = os.getenv("EMAIL_PASS")
-RECIPIENT_EMAIL = os.getenv("EMAIL_RECIPIENT")
 
 def send_error_email(log_content, screenshot_path=None):
+    if not SENDER_EMAIL or not EMAIL_PASSWORD or not RECIPIENT_EMAIL:
+        print("Error email skipped: EMAIL_USER, EMAIL_PASS, or EMAIL_RECIPIENT not set.")
+        return
+
+    subject = "Winter Check Script Failed"
+    body = f"The script encountered an error:\n\n{log_content}"
+    if screenshot_path:
+        body += f"\n\nScreenshot saved at: {screenshot_path}"
+
+    msg = MIMEMultipart()
+    msg["From"] = SENDER_EMAIL
+    msg["To"] = RECIPIENT_EMAIL
+    msg["Subject"] = subject
+    msg.attach(MIMEText(body, "plain"))
+
+    if screenshot_path and os.path.exists(screenshot_path):
+        with open(screenshot_path, "rb") as f:
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(f.read())
+            encoders.encode_base64(part)
+            part.add_header(
+                "Content-Disposition",
+                f'attachment; filename="{os.path.basename(screenshot_path)}"',
+            )
+            msg.attach(part)
+
+    raw_msg = msg.as_string()
+    for attempt in range(1, 4):
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
+                server.login(SENDER_EMAIL, EMAIL_PASSWORD)
+                server.sendmail(SENDER_EMAIL, RECIPIENT_EMAIL, raw_msg)
+            print("Error email sent successfully!")
+            return
+        except Exception as e:
+            print(f"Attempt {attempt} failed to send error email: {e}")
+            if attempt < 3:
+                time.sleep(3)
+
+
+def dismiss_outdated_modal(driver, log_filename=None):
     try:
-        subject = "Winter Check Script Failed"
-        body = f"The script encountered an error:\n\n{log_content}"
-        if screenshot_path:
-            body += f"\n\nScreenshot saved at: {screenshot_path}"
-
-        msg = MIMEMultipart()
-        msg["From"] = SENDER_EMAIL
-        msg["To"] = RECIPIENT_EMAIL
-        msg["Subject"] = subject
-        msg.attach(MIMEText(body, "plain"))
-
-        if screenshot_path and os.path.exists(screenshot_path):
-            with open(screenshot_path, "rb") as f:
-                part = MIMEBase("application", "octet-stream")
-                part.set_payload(f.read())
-                encoders.encode_base64(part)
-                part.add_header(
-                    "Content-Disposition",
-                    f'attachment; filename="{os.path.basename(screenshot_path)}"'
-                )
-                msg.attach(part)
-
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(SENDER_EMAIL, EMAIL_PASSWORD)
-            server.sendmail(SENDER_EMAIL, RECIPIENT_EMAIL, msg.as_string())
-        print("Error email sent successfully!")
+        proceed_buttons = driver.find_elements(
+            By.XPATH,
+            "//button[@data-bs-dismiss='modal' and normalize-space()='Proceed']",
+        )
+        for btn in proceed_buttons:
+            if btn.is_displayed():
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
+                time.sleep(0.2)
+                driver.execute_script("arguments[0].click();", btn)
+                if log_filename:
+                    log_live("Clicked 'Proceed' on Outdated Forecast Data modal.", log_filename)
+                time.sleep(0.5)
+                return True
     except Exception as e:
-        print(f"Failed to send error email: {e}")
+        if log_filename:
+            log_live(f"Failed clicking 'Proceed' modal: {e}", log_filename)
+    return False
 
 
 def wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=None):
@@ -116,34 +149,37 @@ def wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=None):
     actions = ActionChains(driver)
     while time.time() - start_time < timeout:
         try:
+            dismiss_outdated_modal(driver, log_filename)
             dx = random.randint(-50, 50)
             dy = random.randint(-50, 50)
             actions.move_to_element_with_offset(map_area, dx, dy).perform()
             time.sleep(0.8)
-            
+
             tooltip_text = driver.find_element(By.ID, "map-tooltip-number").text.strip().replace(" in.", "")
             sublabel_text = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
-            
+
             if tooltip_text != "" and sublabel_text != "":
                 if log_filename:
                     log_live(f"Tooltip ready ({tooltip_text}) and Sublabel ready ({sublabel_text})", log_filename)
                 return True
         except Exception:
+            dismiss_outdated_modal(driver, log_filename)
             time.sleep(0.5)
     if log_filename:
         log_live("⚠️ Tooltip or Sublabel did not populate within timeout.", log_filename)
     return False
 
 
-def collect_tooltip(driver, map_area, x_offset, y_offset, is_percent=False):
+def collect_tooltip(driver, map_area, x_offset, y_offset, is_percent=False, log_filename=None):
     actions = ActionChains(driver)
     tooltip = ""
     for attempt in range(5):
         try:
+            dismiss_outdated_modal(driver, log_filename)
             dx = random.randint(-5, 5)
             dy = random.randint(-5, 5)
             actions.move_to_element_with_offset(map_area, x_offset + dx, y_offset + dy).perform()
-            time.sleep(0.4) 
+            time.sleep(0.4)
             tooltip = driver.find_element(By.ID, "map-tooltip-number").text.strip()
             tooltip = tooltip.replace(" in.", "")
             if is_percent:
@@ -151,6 +187,7 @@ def collect_tooltip(driver, map_area, x_offset, y_offset, is_percent=False):
             if tooltip != "":
                 break
         except Exception:
+            dismiss_outdated_modal(driver, log_filename)
             time.sleep(0.3)
     if tooltip == "":
         tooltip = "999"
@@ -162,7 +199,7 @@ def safe_float(value, default=999.0):
         return default
     try:
         if str(value).strip().upper() in ["T", "TRACE"]:
-            return 0.01 
+            return 0.01
         return float(value)
     except ValueError:
         return default
@@ -176,19 +213,46 @@ def update_google_sheet(sheet, row_to_write):
 
 
 def check_and_click_refresh(driver, log_filename):
+    dismiss_outdated_modal(driver, log_filename)
     try:
-        refresh_button = driver.find_element(By.ID, "refresh-button")
-        refresh_button.click()
-        log_live("Refresh button clicked.", log_filename)
+        buttons = driver.find_elements(By.ID, "refresh-button")
+        if not buttons:
+            log_live("Checked for refresh button: not present.", log_filename)
+            dismiss_outdated_modal(driver, log_filename)
+            return False
+
+        refresh_button = buttons[0]
+        displayed = refresh_button.is_displayed()
+        enabled = refresh_button.is_enabled()
+        log_live(f"Refresh button found (displayed={displayed}, enabled={enabled}).", log_filename)
+
+        if not displayed or not enabled:
+            dismiss_outdated_modal(driver, log_filename)
+            return False
+
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", refresh_button)
+        time.sleep(0.2)
+
+        try:
+            refresh_button.click()
+            log_live("Refresh button clicked via Selenium click().", log_filename)
+        except Exception as click_err:
+            log_live(f"Selenium click() failed ({click_err}); trying JS click.", log_filename)
+            driver.execute_script("arguments[0].click();", refresh_button)
+            log_live("Refresh button clicked via JS click().", log_filename)
+
         time.sleep(10)
+        dismiss_outdated_modal(driver, log_filename)
         return True
-    except Exception:
-        log_live("Checked for refresh button: not present.", log_filename)
+    except Exception as e:
+        log_live(f"Error while checking/clicking refresh button: {e}", log_filename)
+        dismiss_outdated_modal(driver, log_filename)
         return False
 
 
 def call_webhook_async():
     payload = {"functionName": "checkAndNotify"}
+
     def _send():
         try:
             requests.post(WEBHOOK_URL, json=payload, timeout=15)
@@ -196,8 +260,10 @@ def call_webhook_async():
             pass
         except Exception as e:
             print(f"Webhook request failed: {e}")
+
     threading.Thread(target=_send, daemon=True).start()
     print("Webhook triggered (async)")
+
 
 # -----------------------------
 # MAIN FUNCTION
@@ -213,27 +279,28 @@ def main():
 
     collected_data = {city["city_name"]: {} for city in CITIES}
     current_datetime_display = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
-    
+
     # Global sublabel container - initialized empty so we look for it until we find it
     expected_sublabel = ""
-    
+
     chrome_options = Options()
     chrome_options.add_argument("--window-size=2448,1500")
     chrome_options.add_argument("--headless=new")
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-    
+
     driver = webdriver.Chrome(options=chrome_options)
 
     # Apply stealth to hide automation fingerprints from CloudFront
-    stealth(driver,
-            languages=["en-US", "en"],
-            vendor="Google Inc.",
-            platform="Win32",
-            webgl_vendor="Intel Inc.",
-            renderer="Intel Iris OpenGL Engine",
-            fix_hairline=True,
+    stealth(
+        driver,
+        languages=["en-US", "en"],
+        vendor="Google Inc.",
+        platform="Win32",
+        webgl_vendor="Intel Inc.",
+        renderer="Intel Iris OpenGL Engine",
+        fix_hairline=True,
     )
 
     # Group cities by zoom zone to optimize page loads
@@ -249,26 +316,31 @@ def main():
             driver.get(target_url)
             time.sleep(5)
 
+            dismiss_outdated_modal(driver, log_filename)
             check_and_click_refresh(driver, log_filename)
             map_area = driver.find_element(By.ID, "map")
 
             # --- Collect Snow, Ice, PQPF ---
             for layer in LAYERS:
+                dismiss_outdated_modal(driver, log_filename)
                 driver.find_element(By.CSS_SELECTOR, f"a[value='{layer['value']}']").click()
                 log_live(f"[{zoom_param}] Clicked {layer['name']} layer", log_filename)
                 time.sleep(6)
 
                 if check_and_click_refresh(driver, log_filename):
+                    dismiss_outdated_modal(driver, log_filename)
                     driver.find_element(By.CSS_SELECTOR, f"a[value='{layer['value']}']").click()
                     log_live(f"[{zoom_param}] Re-clicked {layer['name']} layer after refresh", log_filename)
                     time.sleep(6)
 
                 for scenario in SCENARIOS:
+                    dismiss_outdated_modal(driver, log_filename)
                     driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
                     log_live(f"[{zoom_param}] {layer['name']} - switched to scenario: {scenario}", log_filename)
                     time.sleep(2)
 
                     if check_and_click_refresh(driver, log_filename):
+                        dismiss_outdated_modal(driver, log_filename)
                         driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
                         log_live(f"[{zoom_param}] Re-clicked scenario {scenario} after refresh", log_filename)
                         time.sleep(6)
@@ -281,17 +353,27 @@ def main():
                             parsed_label = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
                             if parsed_label != "":
                                 expected_sublabel = parsed_label
-                                log_live(f"Successfully locked expected sublabel text: '{expected_sublabel}' (Parsing stopped for future loops)", log_filename)
+                                log_live(
+                                    f"Successfully locked expected sublabel text: '{expected_sublabel}' (Parsing stopped for future loops)",
+                                    log_filename,
+                                )
                         except Exception:
                             pass
 
                     # Only iterate over cities belonging to the current zoom region
                     for city in regional_cities:
-                        tooltip = collect_tooltip(driver, map_area, city["x_offset"], city["y_offset"])
+                        tooltip = collect_tooltip(
+                            driver,
+                            map_area,
+                            city["x_offset"],
+                            city["y_offset"],
+                            log_filename=log_filename,
+                        )
                         collected_data[city["city_name"]][f"{layer['prefix']}_{scenario}"] = tooltip
                         log_live(f"{city['city_name']} {layer['name']} {scenario} collected: {tooltip}", log_filename)
 
             # --- Snow exceedances ---
+            dismiss_outdated_modal(driver, log_filename)
             driver.find_element(By.CSS_SELECTOR, "a[value='prob_sn']").click()
             log_live(f"[{zoom_param}] Clicked Snow layer for exceedances", log_filename)
             time.sleep(3)
@@ -299,11 +381,13 @@ def main():
 
             for value in EXCEEDANCE_VALUES:
                 try:
+                    dismiss_outdated_modal(driver, log_filename)
                     driver.find_element(By.CSS_SELECTOR, f"a[value='{value}']").click()
                     log_live(f"[{zoom_param}] Clicked Snow exceedance {value}", log_filename)
                     time.sleep(2)
 
                     if check_and_click_refresh(driver, log_filename):
+                        dismiss_outdated_modal(driver, log_filename)
                         driver.find_element(By.CSS_SELECTOR, f"a[value='{value}']").click()
                         log_live(f"[{zoom_param}] Re-clicked Snow exceedance {value} after refresh", log_filename)
                         time.sleep(6)
@@ -312,7 +396,14 @@ def main():
 
                     # Only iterate over cities belonging to the current zoom region
                     for city in regional_cities:
-                        tooltip = collect_tooltip(driver, map_area, city["x_offset"], city["y_offset"], is_percent=True)
+                        tooltip = collect_tooltip(
+                            driver,
+                            map_area,
+                            city["x_offset"],
+                            city["y_offset"],
+                            is_percent=True,
+                            log_filename=log_filename,
+                        )
                         collected_data[city["city_name"]][f"snow_exceed_{value}"] = tooltip
                         log_live(f"{city['city_name']} Snow exceed {value} collected: {tooltip}", log_filename)
                 except Exception as e:
@@ -328,10 +419,10 @@ def main():
         for city in CITIES:
             sheet = client.open_by_url(SPREADSHEET_URL).worksheet(city["sheet_name"])
             c_data = collected_data[city["city_name"]]
-            
+
             row_to_write = [
                 current_datetime_display,
-                final_sublabel, # Passed down cleanly to Column B2
+                final_sublabel,
                 # Snow (C:H) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("snow_low_end")),
                 safe_float(c_data.get("snow_p25")),
@@ -364,7 +455,7 @@ def main():
                 safe_float(c_data.get("snow_exceed_18p0")),
                 # Start / End time (AC:AD)
                 start_time,
-                end_time
+                end_time,
             ]
             update_google_sheet(sheet, row_to_write)
             log_live(f"Updated Google Sheet for {city['city_name']}", log_filename)
@@ -381,6 +472,7 @@ def main():
             log_live(f"Failed to capture screenshot: {se}", log_filename)
 
         log_content = traceback.format_exc()
+        log_live(f"Unhandled exception:\n{log_content}", log_filename)
         send_error_email(log_content, screenshot_path)
 
     finally:
