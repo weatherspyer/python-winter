@@ -59,7 +59,7 @@ LAYERS = [
     {"name": "Ice", "value": "prob_ice", "prefix": "ice"},
     {"name": "PQPF", "value": "pqpf", "prefix": "pqpf"}
 ]
-SCENARIOS = ["expected", "low_end", "high_end"]
+SCENARIOS = ["low_end", "p25", "p50", "p75", "high_end", "expected"]
 EXCEEDANCE_VALUES = ["0p10", "1p00", "2p00", "4p00", "6p00", "8p00", "12p0", "18p0"]
 
 # -----------------------------
@@ -172,7 +172,7 @@ def update_google_sheet(sheet, row_to_write):
     existing_data = sheet.get_all_values()
     if len(existing_data) > 1:
         sheet.insert_row([""], 2)
-    sheet.update(values=[row_to_write], range_name="A2:U2")
+    sheet.update(values=[row_to_write], range_name="A2:AD2")
 
 
 def check_and_click_refresh(driver, log_filename):
@@ -243,7 +243,6 @@ def main():
 
     try:
         # Loop through each regional map view required
-# Loop through each regional map view required
         for zoom_param, regional_cities in cities_by_zoom.items():
             target_url = BASE_MAP_URL.format(zoom_param=zoom_param)
             log_live(f"Navigating to regional map URL: {target_url}", log_filename)
@@ -275,7 +274,6 @@ def main():
                         time.sleep(6)
 
                     wait_for_tooltip_data(driver, map_area, timeout=120, log_filename=log_filename)
-                
 
                     # CRITICAL FIX: Only parse the DOM if we haven't found a sublabel text block yet
                     if not expected_sublabel:
@@ -334,15 +332,28 @@ def main():
             row_to_write = [
                 current_datetime_display,
                 final_sublabel, # Passed down cleanly to Column B2
+                # Snow (C:H) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("snow_low_end")),
-                safe_float(c_data.get("snow_expected")),
+                safe_float(c_data.get("snow_p25")),
+                safe_float(c_data.get("snow_p50")),
+                safe_float(c_data.get("snow_p75")),
                 safe_float(c_data.get("snow_high_end")),
+                safe_float(c_data.get("snow_expected")),
+                # Ice (I:N) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("ice_low_end")),
-                safe_float(c_data.get("ice_expected")),
+                safe_float(c_data.get("ice_p25")),
+                safe_float(c_data.get("ice_p50")),
+                safe_float(c_data.get("ice_p75")),
                 safe_float(c_data.get("ice_high_end")),
+                safe_float(c_data.get("ice_expected")),
+                # PQPF (O:T) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("pqpf_low_end")),
-                safe_float(c_data.get("pqpf_expected")),
+                safe_float(c_data.get("pqpf_p25")),
+                safe_float(c_data.get("pqpf_p50")),
+                safe_float(c_data.get("pqpf_p75")),
                 safe_float(c_data.get("pqpf_high_end")),
+                safe_float(c_data.get("pqpf_expected")),
+                # Snow exceedances (U:AB)
                 safe_float(c_data.get("snow_exceed_0p10")),
                 safe_float(c_data.get("snow_exceed_1p00")),
                 safe_float(c_data.get("snow_exceed_2p00")),
@@ -351,6 +362,7 @@ def main():
                 safe_float(c_data.get("snow_exceed_8p00")),
                 safe_float(c_data.get("snow_exceed_12p0")),
                 safe_float(c_data.get("snow_exceed_18p0")),
+                # Start / End time (AC:AD)
                 start_time,
                 end_time
             ]
