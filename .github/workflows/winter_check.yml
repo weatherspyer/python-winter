@@ -30,9 +30,15 @@ jobs:
         run: pip install -r requirements_winter_check.txt
 
       - name: Create credentials.json
-        run: echo "${{ secrets.GOOGLE_SHEETS_CREDENTIALS }}" | base64 --decode > credentials.json
+        env:
+          GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+        run: printf '%s\n' "$GCP_CREDENTIALS_JSON" > credentials.json
 
       - name: Run Winter Check Script (with retry and live logs)
+        env:
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+          EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
         run: |
           success=0
           for i in 1 2 3; do
@@ -50,9 +56,12 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Error Screenshots
+      - name: Upload Logs and Error Screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: error-screenshots
-          path: screenshots/
+          name: winter-check-logs-and-screenshots
+          path: |
+            logs/
+            screenshots/
+          if-no-files-found: ignore
