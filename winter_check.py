@@ -87,7 +87,7 @@ def send_error_email(log_content, screenshot_path=None):
 
     subject = "Winter Check Script Failed"
     body = f"The script encountered an error:\n\n{log_content}"
-    if screenshot_path:
+    if screenshot_path and os.path.exists(screenshot_path):
         body += f"\n\nScreenshot saved at: {screenshot_path}"
 
     msg = MIMEMultipart()
@@ -250,7 +250,7 @@ def check_and_click_refresh(driver, log_filename):
         return False
 
 
-def call_webhook_async():
+def call_webhook_async(log_filename=None):
     payload = {"functionName": "checkAndNotify"}
 
     def _send():
@@ -259,10 +259,19 @@ def call_webhook_async():
         except requests.exceptions.ReadTimeout:
             pass
         except Exception as e:
-            print(f"Webhook request failed: {e}")
+            msg = f"Webhook request failed: {e}"
+            if log_filename:
+                log_live(msg, log_filename)
+            else:
+                print(msg)
 
-    threading.Thread(target=_send, daemon=True).start()
-    print("Webhook triggered (async)")
+    t = threading.Thread(target=_send)
+    t.start()
+    t.join(timeout=5)
+    if log_filename:
+        log_live("Webhook triggered", log_filename)
+    else:
+        print("Webhook triggered")
 
 
 # -----------------------------
@@ -274,41 +283,43 @@ def main():
     log_filename = os.path.join(LOG_DIR, f"winter_check_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
     log_live(f"Script started at: {start_time}", log_filename)
 
-    creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
-    client = gspread.authorize(creds)
-
-    collected_data = {city["city_name"]: {} for city in CITIES}
-    current_datetime_display = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
-
-    # Global sublabel container - initialized empty so we look for it until we find it
-    expected_sublabel = ""
-
-    chrome_options = Options()
-    chrome_options.add_argument("--window-size=2448,1500")
-    chrome_options.add_argument("--headless=new")
-    chrome_options.add_argument("--no-sandbox")
-    chrome_options.add_argument("--disable-dev-shm-usage")
-    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-
-    driver = webdriver.Chrome(options=chrome_options)
-
-    # Apply stealth to hide automation fingerprints from CloudFront
-    stealth(
-        driver,
-        languages=["en-US", "en"],
-        vendor="Google Inc.",
-        platform="Win32",
-        webgl_vendor="Intel Inc.",
-        renderer="Intel Iris OpenGL Engine",
-        fix_hairline=True,
-    )
-
-    # Group cities by zoom zone to optimize page loads
-    cities_by_zoom = defaultdict(list)
-    for city in CITIES:
-        cities_by_zoom[city["zoom"]].append(city)
+    driver = None
 
     try:
+        creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
+        client = gspread.authorize(creds)
+
+        collected_data = {city["city_name"]: {} for city in CITIES}
+        current_datetime_display = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
+
+        # Global sublabel container - initialized empty so we look for it until we find it
+        expected_sublabel = ""
+
+        chrome_options = Options()
+        chrome_options.add_argument("--window-size=2448,1500")
+        chrome_options.add_argument("--headless=new")
+        chrome_options.add_argument("--no-sandbox")
+        chrome_options.add_argument("--disable-dev-shm-usage")
+        chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+
+        driver = webdriver.Chrome(options=chrome_options)
+
+        # Apply stealth to hide automation fingerprints from CloudFront
+        stealth(
+            driver,
+            languages=["en-US", "en"],
+            vendor="Google Inc.",
+            platform="Win32",
+            webgl_vendor="Intel Inc.",
+            renderer="Intel Iris OpenGL Engine",
+            fix_hairline=True,
+        )
+
+        # Group cities by zoom zone to optimize page loads
+        cities_by_zoom = defaultdict(list)
+        for city in CITIES:
+            cities_by_zoom[city["zoom"]].append(city)
+
         # Loop through each regional map view required
         for zoom_param, regional_cities in cities_by_zoom.items():
             target_url = BASE_MAP_URL.format(zoom_param=zoom_param)
@@ -347,7 +358,7 @@ def main():
 
                     wait_for_tooltip_data(driver, map_area, timeout=120, log_filename=log_filename)
 
-                    # CRITICAL FIX: Only parse the DOM if we haven't found a sublabel text block yet
+                    # Only parse the DOM if we haven't found a sublabel text block yet
                     if not expected_sublabel:
                         try:
                             parsed_label = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
@@ -461,22 +472,27 @@ def main():
             log_live(f"Updated Google Sheet for {city['city_name']}", log_filename)
 
         # --- Call Webhook ---
-        call_webhook_async()
+        call_webhook_async(log_filename)
 
-    except Exception as e:
+    except Exception:
         screenshot_path = os.path.join(SCREENSHOT_DIR, f"winter_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
-        try:
-            driver.save_screenshot(screenshot_path)
-            log_live(f"Saved screenshot: {screenshot_path}", log_filename)
-        except Exception as se:
-            log_live(f"Failed to capture screenshot: {se}", log_filename)
+        saved_screenshot = None
+        if driver:
+            try:
+                driver.save_screenshot(screenshot_path)
+                saved_screenshot = screenshot_path
+                log_live(f"Saved screenshot: {screenshot_path}", log_filename)
+            except Exception as se:
+                log_live(f"Failed to capture screenshot: {se}", log_filename)
 
         log_content = traceback.format_exc()
         log_live(f"Unhandled exception:\n{log_content}", log_filename)
-        send_error_email(log_content, screenshot_path)
+        send_error_email(log_content, saved_screenshot)
+        raise
 
     finally:
-        driver.quit()
+        if driver:
+            driver.quit()
 
 
 if __name__ == "__main__":
