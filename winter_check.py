@@ -327,8 +327,6 @@ def main():
             driver.get(target_url)
             time.sleep(5)
 
-            raise RuntimeError("Testing GitHub Actions error email and screenshot")
-
             dismiss_outdated_modal(driver, log_filename)
             check_and_click_refresh(driver, log_filename)
             map_area = driver.find_element(By.ID, "map")
