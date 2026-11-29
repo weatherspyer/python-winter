@@ -1,1 +1,7 @@
-
+credentials.json
+images/
+logs/
+screenshots/
+__pycache__/
+*.py[cod]
+.env
