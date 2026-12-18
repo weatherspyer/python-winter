@@ -60,8 +60,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: winter-check-logs-and-screenshots
+          name: winter-check-logs-and-screenshots-${{ github.run_id }}
           path: |
             logs/
             screenshots/
+          retention-days: 7
           if-no-files-found: ignore
