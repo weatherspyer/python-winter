@@ -68,6 +68,8 @@ SENDER_EMAIL = os.getenv("EMAIL_USER")
 EMAIL_PASSWORD = os.getenv("EMAIL_PASS")
 RECIPIENT_EMAIL = os.getenv("EMAIL_RECIPIENT")
 
+shot_counter = 0
+
 # -----------------------------
 # HELPER FUNCTIONS
 # -----------------------------
@@ -142,6 +144,30 @@ def dismiss_outdated_modal(driver, log_filename=None):
     return False
 
 
+def save_debug_screenshot(driver, tag, log_filename=None, include_state=True):
+    global shot_counter
+    shot_counter += 1
+    ts = datetime.now().strftime("%H%M%S")
+    path = os.path.join(SCREENSHOT_DIR, f"{shot_counter:02d}_{ts}_{tag}.png")
+
+    extra = ""
+    if include_state:
+        try:
+            tip = driver.find_element(By.ID, "map-tooltip-number").text.strip()
+            sub = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
+            extra = f" | url={driver.current_url} | tip={tip!r} | sub={sub!r}"
+        except Exception as e:
+            extra = f" | state_err={e}"
+
+    try:
+        driver.save_screenshot(path)
+        if log_filename:
+            log_live(f"Screenshot saved: {path}{extra}", log_filename)
+    except Exception as e:
+        if log_filename:
+            log_live(f"Screenshot failed ({tag}): {e}", log_filename)
+
+
 def wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=None):
     if log_filename:
         log_live("Waiting for tooltip and sublabel to populate...", log_filename)
@@ -190,6 +216,7 @@ def collect_tooltip(driver, map_area, x_offset, y_offset, is_percent=False, log_
             dismiss_outdated_modal(driver, log_filename)
             time.sleep(0.3)
     if tooltip == "":
+        save_debug_screenshot(driver, f"miss_{x_offset}_{y_offset}", log_filename)
         tooltip = "999"
     return tooltip
 
@@ -326,9 +353,11 @@ def main():
             log_live(f"Navigating to regional map URL: {target_url}", log_filename)
             driver.get(target_url)
             time.sleep(5)
+            save_debug_screenshot(driver, f"{zoom_param}_01_initial_load", log_filename)
 
             dismiss_outdated_modal(driver, log_filename)
             check_and_click_refresh(driver, log_filename)
+            save_debug_screenshot(driver, f"{zoom_param}_02_after_refresh", log_filename)
             map_area = driver.find_element(By.ID, "map")
 
             # --- Collect Snow, Ice, PQPF ---
@@ -344,6 +373,8 @@ def main():
                     log_live(f"[{zoom_param}] Re-clicked {layer['name']} layer after refresh", log_filename)
                     time.sleep(6)
 
+                save_debug_screenshot(driver, f"{zoom_param}_03_layer_{layer['prefix']}", log_filename)
+
                 for scenario in SCENARIOS:
                     dismiss_outdated_modal(driver, log_filename)
                     driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
@@ -355,6 +386,9 @@ def main():
                         driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
                         log_live(f"[{zoom_param}] Re-clicked scenario {scenario} after refresh", log_filename)
                         time.sleep(6)
+
+                    if scenario == "low_end":
+                        save_debug_screenshot(driver, f"{zoom_param}_04_{layer['prefix']}_{scenario}", log_filename)
 
                     wait_for_tooltip_data(driver, map_area, timeout=120, log_filename=log_filename)
 
