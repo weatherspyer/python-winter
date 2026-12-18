@@ -34,6 +34,20 @@ jobs:
           GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
         run: printf '%s\n' "$GCP_CREDENTIALS_JSON" > credentials.json
 
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:github-actions
+
+      - name: Route traffic through Mac mini exit node
+        run: |
+          echo "IP before exit node: $(curl -s --max-time 10 https://ifconfig.me || true)"
+          sudo tailscale set --exit-node="${{ secrets.TS_EXIT_NODE }}" --exit-node-allow-lan-access=true
+          echo "IP via exit node: $(curl -s --max-time 15 https://ifconfig.me || true)"
+          curl -sI --max-time 15 -A "Mozilla/5.0" "https://www.wpc.ncep.noaa.gov/Prob_Precip/?zoom=PBZ" | head -n 10
+
       - name: Run Winter Check Script (with retry and live logs)
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
