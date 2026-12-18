@@ -6,6 +6,7 @@ on:
 jobs:
   run-script:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true  # Opt into Node 24 now
 
@@ -50,6 +51,7 @@ jobs:
 
       - name: Run Winter Check Script (with retry and live logs)
         env:
+          PYTHONUNBUFFERED: "1"
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
@@ -57,14 +59,14 @@ jobs:
           success=0
           for i in 1 2 3; do
             echo "Attempt $i..."
-            if python -u winter_check.py; then
+            if timeout 540 python -u winter_check.py; then
               success=1
               break
             fi
             echo "Attempt $i failed. Retrying in 20 seconds..."
             sleep 20
           done
-          
+
           if [ $success -ne 1 ]; then
             echo "All attempts failed."
             exit 1
