@@ -48,6 +48,12 @@ WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzw8urLAI5RJNHsixvaQfRwKe
 # Base URL template
 BASE_MAP_URL = "https://www.wpc.ncep.noaa.gov/Prob_Precip/?zoom={zoom_param}"
 
+# Timeouts (seconds)
+PAGE_LOAD_TIMEOUT = 60
+SCRIPT_TIMEOUT = 60
+IMPLICIT_WAIT_TIMEOUT = 15
+MAX_RUN_SECONDS = 480
+
 # Cities configuration
 CITIES = [
     {"zoom": "PBZ", "x_offset": -24, "y_offset": -396, "city_name": "Conneaut", "sheet_name": "Conneaut"},
@@ -77,14 +83,38 @@ shot_counter = 0
 def log_live(message, log_filename):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{timestamp} - {message}"
-    print(line)
-    with open(log_filename, "a") as log_file:
+    print(line, flush=True)
+    with open(log_filename, "a", encoding="utf-8") as log_file:
         log_file.write(line + "\n")
+        log_file.flush()
+
+
+def check_deadline(run_started_monotonic, log_filename, stage):
+    elapsed = time.monotonic() - run_started_monotonic
+    if elapsed > MAX_RUN_SECONDS:
+        raise TimeoutError(f"Exceeded MAX_RUN_SECONDS ({MAX_RUN_SECONDS}s) during stage: {stage}")
+
+
+def quit_driver_safely(driver, log_filename=None, timeout=15):
+    if not driver:
+        return
+
+    def _quit():
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_quit, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive() and log_filename:
+        log_live(f"driver.quit() timed out after {timeout}s; continuing cleanup.", log_filename)
 
 
 def send_error_email(log_content, screenshot_path=None):
     if not SENDER_EMAIL or not EMAIL_PASSWORD or not RECIPIENT_EMAIL:
-        print("Error email skipped: EMAIL_USER, EMAIL_PASS, or EMAIL_RECIPIENT not set.")
+        print("Error email skipped: EMAIL_USER, EMAIL_PASS, or EMAIL_RECIPIENT not set.", flush=True)
         return
 
     subject = "Winter Check Script Failed"
@@ -115,10 +145,10 @@ def send_error_email(log_content, screenshot_path=None):
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
                 server.login(SENDER_EMAIL, EMAIL_PASSWORD)
                 server.sendmail(SENDER_EMAIL, RECIPIENT_EMAIL, raw_msg)
-            print("Error email sent successfully!")
+            print("Error email sent successfully!", flush=True)
             return
         except Exception as e:
-            print(f"Attempt {attempt} failed to send error email: {e}")
+            print(f"Attempt {attempt} failed to send error email: {e}", flush=True)
             if attempt < 3:
                 time.sleep(3)
 
@@ -192,7 +222,7 @@ def wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=None):
             dismiss_outdated_modal(driver, log_filename)
             time.sleep(0.5)
     if log_filename:
-        log_live("⚠️ Tooltip or Sublabel did not populate within timeout.", log_filename)
+        log_live("Tooltip or Sublabel did not populate within timeout.", log_filename)
     return False
 
 
@@ -290,15 +320,15 @@ def call_webhook_async(log_filename=None):
             if log_filename:
                 log_live(msg, log_filename)
             else:
-                print(msg)
+                print(msg, flush=True)
 
-    t = threading.Thread(target=_send)
+    t = threading.Thread(target=_send, daemon=True)
     t.start()
     t.join(timeout=5)
     if log_filename:
         log_live("Webhook triggered", log_filename)
     else:
-        print("Webhook triggered")
+        print("Webhook triggered", flush=True)
 
 
 # -----------------------------
@@ -306,6 +336,7 @@ def call_webhook_async(log_filename=None):
 # -----------------------------
 
 def main():
+    run_started_monotonic = time.monotonic()
     start_time = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
     log_filename = os.path.join(LOG_DIR, f"winter_check_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
     log_live(f"Script started at: {start_time}", log_filename)
@@ -313,15 +344,16 @@ def main():
     driver = None
 
     try:
+        log_live("Authorizing Google Sheets client...", log_filename)
         creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
         client = gspread.authorize(creds)
+        spreadsheet = client.open_by_url(SPREADSHEET_URL)
 
         collected_data = {city["city_name"]: {} for city in CITIES}
         current_datetime_display = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
-
-        # Global sublabel container - initialized empty so we look for it until we find it
         expected_sublabel = ""
 
+        log_live("Launching headless Chrome WebDriver...", log_filename)
         chrome_options = Options()
         chrome_options.add_argument("--window-size=2448,1500")
         chrome_options.add_argument("--headless=new")
@@ -330,6 +362,9 @@ def main():
         chrome_options.add_argument("--disable-blink-features=AutomationControlled")
 
         driver = webdriver.Chrome(options=chrome_options)
+        driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+        driver.set_script_timeout(SCRIPT_TIMEOUT)
+        driver.implicitly_wait(IMPLICIT_WAIT_TIMEOUT)
 
         stealth(
             driver,
@@ -341,13 +376,12 @@ def main():
             fix_hairline=True,
         )
 
-        # Group cities by zoom zone to optimize page loads
         cities_by_zoom = defaultdict(list)
         for city in CITIES:
             cities_by_zoom[city["zoom"]].append(city)
 
-        # Loop through each regional map view required
         for zoom_param, regional_cities in cities_by_zoom.items():
+            check_deadline(run_started_monotonic, log_filename, f"zoom {zoom_param} start")
             target_url = BASE_MAP_URL.format(zoom_param=zoom_param)
             log_live(f"Navigating to regional map URL: {target_url}", log_filename)
             driver.get(target_url)
@@ -357,10 +391,11 @@ def main():
             dismiss_outdated_modal(driver, log_filename)
             check_and_click_refresh(driver, log_filename)
             save_debug_screenshot(driver, f"{zoom_param}_02_after_refresh", log_filename)
-            map_area = driver.find_element(By.ID, "map")
+            map_area = WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.ID, "map")))
 
             # --- Collect Snow, Ice, PQPF ---
             for layer in LAYERS:
+                check_deadline(run_started_monotonic, log_filename, f"layer {layer['name']}")
                 dismiss_outdated_modal(driver, log_filename)
                 driver.find_element(By.CSS_SELECTOR, f"a[value='{layer['value']}']").click()
                 log_live(f"[{zoom_param}] Clicked {layer['name']} layer", log_filename)
@@ -375,6 +410,7 @@ def main():
                 save_debug_screenshot(driver, f"{zoom_param}_03_layer_{layer['prefix']}", log_filename)
 
                 for scenario in SCENARIOS:
+                    check_deadline(run_started_monotonic, log_filename, f"{layer['name']} {scenario}")
                     dismiss_outdated_modal(driver, log_filename)
                     driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
                     log_live(f"[{zoom_param}] {layer['name']} - switched to scenario: {scenario}", log_filename)
@@ -389,9 +425,8 @@ def main():
                     if scenario == "low_end":
                         save_debug_screenshot(driver, f"{zoom_param}_04_{layer['prefix']}_{scenario}", log_filename)
 
-                    wait_for_tooltip_data(driver, map_area, timeout=120, log_filename=log_filename)
+                    wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=log_filename)
 
-                    # Only parse the DOM if we haven't found a sublabel text block yet
                     if not expected_sublabel:
                         try:
                             parsed_label = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
@@ -404,7 +439,6 @@ def main():
                         except Exception:
                             pass
 
-                    # Only iterate over cities belonging to the current zoom region
                     for city in regional_cities:
                         tooltip = collect_tooltip(
                             driver,
@@ -417,14 +451,16 @@ def main():
                         log_live(f"{city['city_name']} {layer['name']} {scenario} collected: {tooltip}", log_filename)
 
             # --- Snow exceedances ---
+            check_deadline(run_started_monotonic, log_filename, "snow exceedances")
             dismiss_outdated_modal(driver, log_filename)
             driver.find_element(By.CSS_SELECTOR, "a[value='prob_sn']").click()
             log_live(f"[{zoom_param}] Clicked Snow layer for exceedances", log_filename)
             time.sleep(3)
-            map_area = driver.find_element(By.ID, "map")
+            map_area = WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.ID, "map")))
 
             for value in EXCEEDANCE_VALUES:
                 try:
+                    check_deadline(run_started_monotonic, log_filename, f"exceedance {value}")
                     dismiss_outdated_modal(driver, log_filename)
                     driver.find_element(By.CSS_SELECTOR, f"a[value='{value}']").click()
                     log_live(f"[{zoom_param}] Clicked Snow exceedance {value}", log_filename)
@@ -436,9 +472,8 @@ def main():
                         log_live(f"[{zoom_param}] Re-clicked Snow exceedance {value} after refresh", log_filename)
                         time.sleep(6)
 
-                    wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=log_filename)
+                    wait_for_tooltip_data(driver, map_area, timeout=45, log_filename=log_filename)
 
-                    # Only iterate over cities belonging to the current zoom region
                     for city in regional_cities:
                         tooltip = collect_tooltip(
                             driver,
@@ -450,45 +485,43 @@ def main():
                         )
                         collected_data[city["city_name"]][f"snow_exceed_{value}"] = tooltip
                         log_live(f"{city['city_name']} Snow exceed {value} collected: {tooltip}", log_filename)
+                except TimeoutError:
+                    raise
                 except Exception as e:
                     log_live(f"Failed to collect Snow exceedance {value} for region {zoom_param}: {e}", log_filename)
 
         end_time = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
         log_live(f"Script processing ended at: {end_time}", log_filename)
 
-        # Fallback if no sublabel string was extracted across any maps
         final_sublabel = expected_sublabel if expected_sublabel else "Unknown Period"
 
         # --- Update Google Sheets ---
+        log_live("Updating Google Sheets worksheets...", log_filename)
         for city in CITIES:
-            sheet = client.open_by_url(SPREADSHEET_URL).worksheet(city["sheet_name"])
+            sheet = spreadsheet.worksheet(city["sheet_name"])
             c_data = collected_data[city["city_name"]]
 
             row_to_write = [
                 current_datetime_display,
                 final_sublabel,
-                # Snow (C:H) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("snow_low_end")),
                 safe_float(c_data.get("snow_p25")),
                 safe_float(c_data.get("snow_p50")),
                 safe_float(c_data.get("snow_p75")),
                 safe_float(c_data.get("snow_high_end")),
                 safe_float(c_data.get("snow_expected")),
-                # Ice (I:N) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("ice_low_end")),
                 safe_float(c_data.get("ice_p25")),
                 safe_float(c_data.get("ice_p50")),
                 safe_float(c_data.get("ice_p75")),
                 safe_float(c_data.get("ice_high_end")),
                 safe_float(c_data.get("ice_expected")),
-                # PQPF (O:T) -> low, p25, p50, p75, high, expected
                 safe_float(c_data.get("pqpf_low_end")),
                 safe_float(c_data.get("pqpf_p25")),
                 safe_float(c_data.get("pqpf_p50")),
                 safe_float(c_data.get("pqpf_p75")),
                 safe_float(c_data.get("pqpf_high_end")),
                 safe_float(c_data.get("pqpf_expected")),
-                # Snow exceedances (U:AB)
                 safe_float(c_data.get("snow_exceed_0p10")),
                 safe_float(c_data.get("snow_exceed_1p00")),
                 safe_float(c_data.get("snow_exceed_2p00")),
@@ -497,7 +530,6 @@ def main():
                 safe_float(c_data.get("snow_exceed_8p00")),
                 safe_float(c_data.get("snow_exceed_12p0")),
                 safe_float(c_data.get("snow_exceed_18p0")),
-                # Start / End time (AC:AD)
                 start_time,
                 end_time,
             ]
@@ -524,8 +556,7 @@ def main():
         raise
 
     finally:
-        if driver:
-            driver.quit()
+        quit_driver_safely(driver, log_filename=log_filename, timeout=15)
 
 
 if __name__ == "__main__":
