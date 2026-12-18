@@ -331,16 +331,16 @@ def main():
 
         driver = webdriver.Chrome(options=chrome_options)
 
-        # Apply stealth to hide automation fingerprints from CloudFront
-        stealth(
-            driver,
-            languages=["en-US", "en"],
-            vendor="Google Inc.",
-            platform="Win32",
-            webgl_vendor="Intel Inc.",
-            renderer="Intel Iris OpenGL Engine",
-            fix_hairline=True,
-        )
+        # Temporarily disabled for Step 3 test:
+        # stealth(
+        #     driver,
+        #     languages=["en-US", "en"],
+        #     vendor="Google Inc.",
+        #     platform="Win32",
+        #     webgl_vendor="Intel Inc.",
+        #     renderer="Intel Iris OpenGL Engine",
+        #     fix_hairline=True,
+        # )
 
         # Group cities by zoom zone to optimize page loads
         cities_by_zoom = defaultdict(list)
