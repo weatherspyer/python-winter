@@ -1,9 +1,6 @@
 name: Winter Check GeoTIFF
 
 on:
-  schedule:
-    # Runs at :25 past the hour (adjust to match WPC publish lag)
-    - cron: "25 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
