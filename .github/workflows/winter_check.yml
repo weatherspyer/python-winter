@@ -6,7 +6,7 @@ on:
 jobs:
   run-script:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true  # Opt into Node 24 now
 
@@ -20,7 +20,7 @@ jobs:
           python-version: "3.11"
 
       - name: Cache pip
-        uses: actions/cache@v5  # upgrade from v4 -> v5
+        uses: actions/cache@v5
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements_winter_check.txt') }}
@@ -46,7 +46,10 @@ jobs:
         run: |
           echo "IP before exit node: $(curl -s --max-time 10 https://ifconfig.me || true)"
           sudo tailscale set --exit-node="${{ secrets.TS_EXIT_NODE }}" --exit-node-allow-lan-access=true
+          tailscale status --peers=false
           echo "IP via exit node: $(curl -s --max-time 15 https://ifconfig.me || true)"
+          echo "IPv4 via exit node: $(curl -4 -s --max-time 15 https://ifconfig.me || true)"
+          echo "IPv6 via exit node: $(curl -6 -s --max-time 15 https://ifconfig.me || true)"
           curl -sI --max-time 15 -A "Mozilla/5.0" "https://www.wpc.ncep.noaa.gov/Prob_Precip/?zoom=PBZ" | head -n 10
 
       - name: Run Winter Check Script (with retry and live logs)
