@@ -363,6 +363,11 @@ def main():
         chrome_options.add_argument(
             "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
+        chrome_options.add_argument("--enable-webgl")
+        chrome_options.add_argument("--enable-unsafe-swiftshader")
+        chrome_options.add_argument("--use-gl=angle")
+        chrome_options.add_argument("--use-angle=swiftshader")
+        chrome_options.add_argument("--ignore-gpu-blocklist")
 
         driver = webdriver.Chrome(options=chrome_options)
         driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
