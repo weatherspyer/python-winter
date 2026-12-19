@@ -328,6 +328,11 @@ def main():
         chrome_options.add_argument("--no-sandbox")
         chrome_options.add_argument("--disable-dev-shm-usage")
         chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+        chrome_options.add_argument("--enable-webgl")
+        chrome_options.add_argument("--enable-unsafe-swiftshader")
+        chrome_options.add_argument("--use-gl=angle")
+        chrome_options.add_argument("--use-angle=swiftshader")
+        chrome_options.add_argument("--ignore-gpu-blocklist")
 
         driver = webdriver.Chrome(options=chrome_options)
 
@@ -336,9 +341,9 @@ def main():
             driver,
             languages=["en-US", "en"],
             vendor="Google Inc.",
-            platform="Win32",
-            webgl_vendor="Intel Inc.",
-            renderer="Intel Iris OpenGL Engine",
+            platform="MacIntel",
+            webgl_vendor="Google Inc. (Google)",
+            renderer="ANGLE (Google, Vulkan 1.3.0 SwiftShader Device, SwiftShader driver)",
             fix_hairline=True,
         )
 
