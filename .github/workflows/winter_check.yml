@@ -11,6 +11,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: winter-check-geotiff
+  cancel-in-progress: false
+
 jobs:
   winter-check:
     runs-on: ubuntu-latest
@@ -37,17 +41,51 @@ jobs:
         run: |
           printf '%s\n' "$GCP_CREDENTIALS_JSON" > credentials.json
 
-      - name: Run Winter Check
+      - name: Run Winter Check with transient HTTP retry backoff
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python winter_check_geotiff.py --dry-run
-          else
-            python winter_check_geotiff.py
-          fi
+          set -euo pipefail
+
+          max_attempts=4
+          base_delay=15
+          attempt=1
+
+          while true; do
+            set +e
+            if [ "$DRY_RUN" = "true" ]; then
+              python winter_check_geotiff.py --dry-run
+            else
+              python winter_check_geotiff.py
+            fi
+            rc=$?
+            set -e
+
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+
+            latest_log="$(ls -t logs/*.log 2>/dev/null | head -n 1 || true)"
+            transient=false
+            if [ -n "$latest_log" ] && grep -Eq 'HTTP (429|500|502|503|504)|Read timed out|ConnectionError|RemoteDisconnected' "$latest_log"; then
+              transient=true
+            fi
+
+            if [ "$transient" = "false" ] || [ "$attempt" -ge "$max_attempts" ]; then
+              echo "Winter Check failed (exit code $rc, transient=$transient, attempt=$attempt/$max_attempts)."
+              exit "$rc"
+            fi
+
+            sleep_seconds=$((base_delay * (2 ** (attempt - 1)) + (RANDOM % 10)))
+            echo "Transient HTTP/network issue detected on attempt $attempt/$max_attempts; retrying in ${sleep_seconds}s..."
+            sleep "$sleep_seconds"
+            attempt=$((attempt + 1))
+          done
 
       - name: Remove credentials file
         if: always()
