@@ -418,4 +418,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="WPC PPP GeoTIFF winter check")
     parser.add_argument("--dry-run", action="store_true", help="Sample GeoTIFFs and print rows without updating Sheets or webhook")
     args = parser.parse_args()
-    main(dry_run=args.dry_run)winter_check_geotiff.py
+    main(dry_run=args.dry_run)
