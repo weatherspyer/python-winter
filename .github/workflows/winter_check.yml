@@ -1,68 +1,62 @@
-name: Run Winter Check Script
+name: Winter Check GeoTIFF
 
 on:
+  schedule:
+    # Runs at :25 past the hour (adjust to match WPC publish lag)
+    - cron: "25 * * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without updating Google Sheets or webhook"
+        type: boolean
+        default: false
 
 jobs:
-  run-script:
+  winter-check:
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true  # Opt into Node 24 now
+    timeout-minutes: 10
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Cache pip
-        uses: actions/cache@v5  # upgrade from v4 -> v5
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements_winter_check.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+          cache: "pip"
+          cache-dependency-path: requirements_winter_check_geotiff.txt
 
       - name: Install dependencies
-        run: pip install -r requirements_winter_check.txt
+        run: python -m pip install -r requirements_winter_check_geotiff.txt
 
-      - name: Create credentials.json
+      - name: Write Google service account credentials
+        if: ${{ !inputs.dry_run }}
         env:
           GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
-        run: printf '%s\n' "$GCP_CREDENTIALS_JSON" > credentials.json
+        run: |
+          printf '%s\n' "$GCP_CREDENTIALS_JSON" > credentials.json
 
-      - name: Run Winter Check Script (with retry and live logs)
+      - name: Run Winter Check
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
         run: |
-          success=0
-          for i in 1 2 3; do
-            echo "Attempt $i..."
-            if python -u winter_check.py; then
-              success=1
-              break
-            fi
-            echo "Attempt $i failed. Retrying in 20 seconds..."
-            sleep 20
-          done
-          
-          if [ $success -ne 1 ]; then
-            echo "All attempts failed."
-            exit 1
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python winter_check_geotiff.py --dry-run
+          else
+            python winter_check_geotiff.py
           fi
 
-      - name: Upload Logs and Error Screenshots
+      - name: Remove credentials file
+        if: always()
+        run: rm -f credentials.json
+
+      - name: Upload run logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: winter-check-logs-and-screenshots-${{ github.run_id }}
-          path: |
-            logs/
-            screenshots/
-          retention-days: 7
+          name: winter-check-logs-${{ github.run_id }}
+          path: logs/*.log
           if-no-files-found: ignore
