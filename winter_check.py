@@ -6,7 +6,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium_stealth import stealth
+# from selenium_stealth import stealth
 import time
 import gspread
 from google.oauth2.service_account import Credentials
@@ -366,15 +366,15 @@ def main():
         driver.set_script_timeout(SCRIPT_TIMEOUT)
         driver.implicitly_wait(IMPLICIT_WAIT_TIMEOUT)
 
-        stealth(
-            driver,
-            languages=["en-US", "en"],
-            vendor="Google Inc.",
-            platform="Win32",
-            webgl_vendor="Intel Inc.",
-            renderer="Intel Iris OpenGL Engine",
-            fix_hairline=True,
-        )
+        # stealth(
+        #     driver,
+        #     languages=["en-US", "en"],
+        #     vendor="Google Inc.",
+        #     platform="Win32",
+        #     webgl_vendor="Intel Inc.",
+        #     renderer="Intel Iris OpenGL Engine",
+        #     fix_hairline=True,
+        # )
 
         cities_by_zoom = defaultdict(list)
         for city in CITIES:
