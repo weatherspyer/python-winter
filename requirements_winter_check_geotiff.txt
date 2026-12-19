@@ -1,0 +1,5 @@
+gspread
+google-auth
+requests
+rasterio
+pyproj
