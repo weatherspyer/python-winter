@@ -27,7 +27,15 @@ import requests
 # CONFIG
 # -----------------------------
 
-SHEET_ID = os.getenv("SHEET_ID", "1Rvtty87YjHeyfTikr9mPSNeJypkf-Ks-IQk50xiPhSM")
+DEFAULT_SHEET_ID = "1Rvtty87YjHeyfTikr9mPSNeJypkf-Ks-IQk50xiPhSM"
+DEFAULT_WEBHOOK_URL = (
+    "https://script.google.com/macros/s/"
+    "AKfycbzw8urLAI5RJNHsixvaQfRwKe-LBD2OwhXZJh8QBZkcPBZ8Y__5tcE6M7fnywm3N5NsMg/exec"
+)
+
+SHEET_ID = (os.getenv("SHEET_ID") or "").strip() or DEFAULT_SHEET_ID
+WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
+
 LOG_DIR = "logs"
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -35,12 +43,6 @@ GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
-
-SPREADSHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
-WEBHOOK_URL = os.getenv(
-    "WEBHOOK_URL",
-    "https://script.google.com/macros/s/AKfycbzw8urLAI5RJNHsixvaQfRwKe-LBD2OwhXZJh8QBZkcPBZ8Y__5tcE6M7fnywm3N5NsMg/exec",
-)
 
 PPP_BASE = "https://www.wpc.ncep.noaa.gov/Prob_Precip"
 REGION = "co"
@@ -79,9 +81,9 @@ PTYPE_PREFIX = {
     "pqpf": "pp",
 }
 
-SENDER_EMAIL = os.getenv("EMAIL_USER")
-EMAIL_PASSWORD = os.getenv("EMAIL_PASS")
-RECIPIENT_EMAIL = os.getenv("EMAIL_RECIPIENT")
+SENDER_EMAIL = (os.getenv("EMAIL_USER") or "").strip()
+EMAIL_PASSWORD = (os.getenv("EMAIL_PASS") or "").strip()
+RECIPIENT_EMAIL = (os.getenv("EMAIL_RECIPIENT") or "").strip()
 ET = ZoneInfo("America/New_York")
 
 
@@ -142,6 +144,14 @@ def send_error_email(
 
 
 def call_webhook_async(log_filename: str | None = None) -> None:
+    if not WEBHOOK_URL:
+        msg = "Webhook skipped: WEBHOOK_URL is empty."
+        if log_filename:
+            log_live(msg, log_filename)
+        else:
+            print(msg)
+        return
+
     payload = {"functionName": "checkAndNotify"}
 
     def _send() -> None:
@@ -469,9 +479,11 @@ def main(dry_run: bool = False) -> None:
             for sheet_name, row in rows_by_city.items():
                 log_live(f"[DRY RUN] {sheet_name}: {row}", log_filename)
         else:
+            if not SHEET_ID:
+                raise ValueError("SHEET_ID is empty.")
             creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
             client = gspread.authorize(creds)
-            spreadsheet = client.open_by_url(SPREADSHEET_URL)
+            spreadsheet = client.open_by_key(SHEET_ID)
 
             for city in CITIES:
                 sheet = spreadsheet.worksheet(city["sheet_name"])
