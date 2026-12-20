@@ -1,111 +1,121 @@
 #!/usr/bin/env python3
 
-from selenium.webdriver.common.action_chains import ActionChains
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
-from selenium_stealth import stealth
+import argparse
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from email import encoders
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+import math
+import os
+import re
+import smtplib
+import threading
 import time
+import traceback
+from typing import Any
+from zoneinfo import ZoneInfo
+
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import datetime
-from zoneinfo import ZoneInfo
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.mime.base import MIMEBase
-from email import encoders
-import os
-import random
-import traceback
+from pyproj import Transformer
+import rasterio
 import requests
-import json
-import threading
-from collections import defaultdict
 
 # -----------------------------
 # CONFIG
 # -----------------------------
 
-SHEET_ID = "1Rvtty87YjHeyfTikr9mPSNeJypkf-Ks-IQk50xiPhSM"
-IMAGE_DIR = "images"
+WINTER_CHECK_SHEET_ID = "1Rvtty87YjHeyfTikr9mPSNeJypkf-Ks-IQk50xiPhSM"
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+
+USER_AGENT = os.getenv(
+    "WPC_USER_AGENT",
+    "wpc-ppp-geotiff-checker/1.0 (github-actions)",
+)
+
 LOG_DIR = "logs"
-SCREENSHOT_DIR = "screenshots"
-os.makedirs(IMAGE_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
-os.makedirs(SCREENSHOT_DIR, exist_ok=True)
 
 GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
 
-SPREADSHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
-WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzw8urLAI5RJNHsixvaQfRwKe-LBD2OwhXZJh8QBZkcPBZ8Y__5tcE6M7fnywm3N5NsMg/exec"
+PPP_BASE = "https://www.wpc.ncep.noaa.gov/Prob_Precip"
+REGION = "co"
 
-# Base URL template
-BASE_MAP_URL = "https://www.wpc.ncep.noaa.gov/Prob_Precip/?zoom={zoom_param}"
-
-# Cities configuration
 CITIES = [
-    {"zoom": "PBZ", "x_offset": -24, "y_offset": -396, "city_name": "Conneaut", "sheet_name": "Conneaut"},
-    {"zoom": "PBZ", "x_offset": 92, "y_offset": -79, "city_name": "Shaler", "sheet_name": "Shaler"},
-    {"zoom": "PBZ", "x_offset": -56, "y_offset": 209, "city_name": "Austintown", "sheet_name": "Austintown"},
-    {"zoom": "PBZ", "x_offset": 510, "y_offset": 319, "city_name": "Haymarket", "sheet_name": "Haymarket"},
+    {"city_name": "Conneaut", "sheet_name": "Conneaut", "lat": 41.87034773138806, "lon": -80.60000448519963},
+    {"city_name": "Shaler", "sheet_name": "Shaler", "lat": 40.55063216615317, "lon": -79.97748935140683},
+    {"city_name": "Austintown", "sheet_name": "Austintown", "lat": 41.09072620312663, "lon": -80.76744510196711},
+    {"city_name": "Haymarket", "sheet_name": "Haymarket", "lat": 38.86799243156408, "lon": -77.66374799739877},
 ]
 
-LAYERS = [
-    {"name": "Snow", "value": "prob_sn", "prefix": "snow"},
-    {"name": "Ice", "value": "prob_ice", "prefix": "ice"},
-    {"name": "PQPF", "value": "pqpf", "prefix": "pqpf"},
+SCENARIOS = [
+    ("low_end", "ip0p10"),
+    ("p25", "ip0p25"),
+    ("p50", "ip0p50"),
+    ("p75", "ip0p75"),
+    ("high_end", "ip0p90"),
+    ("expected", "ipndfd"),
 ]
-SCENARIOS = ["low_end", "p25", "p50", "p75", "high_end", "expected"]
-EXCEEDANCE_VALUES = ["0p10", "1p00", "2p00", "4p00", "6p00", "8p00", "12p0", "18p0"]
+
+EXCEEDANCE_CODES = [
+    ("0p10", "ige0p10"),
+    ("1p00", "ige1p00"),
+    ("2p00", "ige2p00"),
+    ("4p00", "ige4p00"),
+    ("6p00", "ige6p00"),
+    ("8p00", "ige8p00"),
+    ("12p0", "ige12p0"),
+    ("18p0", "ige18p0"),
+]
+
+PTYPE_PREFIX = {
+    "snow": "pw",
+    "ice": "pz",
+    "pqpf": "pp",
+}
 
 SENDER_EMAIL = os.getenv("EMAIL_USER")
 EMAIL_PASSWORD = os.getenv("EMAIL_PASS")
 RECIPIENT_EMAIL = os.getenv("EMAIL_RECIPIENT")
+ET = ZoneInfo("America/New_York")
 
-shot_counter = 0
 
 # -----------------------------
-# HELPER FUNCTIONS
+# LOGGING & NOTIFICATIONS
 # -----------------------------
 
-def log_live(message, log_filename):
+def log_live(message: str, log_filename: str) -> None:
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{timestamp} - {message}"
     print(line)
-    with open(log_filename, "a") as log_file:
+    with open(log_filename, "a", encoding="utf-8") as log_file:
         log_file.write(line + "\n")
 
 
-def send_error_email(log_content, screenshot_path=None):
+def send_error_email(log_content: str, log_filename: str | None = None) -> None:
     if not SENDER_EMAIL or not EMAIL_PASSWORD or not RECIPIENT_EMAIL:
         print("Error email skipped: EMAIL_USER, EMAIL_PASS, or EMAIL_RECIPIENT not set.")
         return
 
-    subject = "Winter Check Script Failed"
-    body = f"The script encountered an error:\n\n{log_content}"
-    if screenshot_path and os.path.exists(screenshot_path):
-        body += f"\n\nScreenshot saved at: {screenshot_path}"
-
     msg = MIMEMultipart()
     msg["From"] = SENDER_EMAIL
     msg["To"] = RECIPIENT_EMAIL
-    msg["Subject"] = subject
-    msg.attach(MIMEText(body, "plain"))
+    msg["Subject"] = "Winter Check Script Failed"
+    msg.attach(MIMEText(f"The script encountered an error:\n\n{log_content}", "plain"))
 
-    if screenshot_path and os.path.exists(screenshot_path):
-        with open(screenshot_path, "rb") as f:
+    if log_filename and os.path.exists(log_filename):
+        with open(log_filename, "rb") as f:
             part = MIMEBase("application", "octet-stream")
             part.set_payload(f.read())
             encoders.encode_base64(part)
             part.add_header(
                 "Content-Disposition",
-                f'attachment; filename="{os.path.basename(screenshot_path)}"',
+                f'attachment; filename="{os.path.basename(log_filename)}"',
             )
             msg.attach(part)
 
@@ -123,166 +133,25 @@ def send_error_email(log_content, screenshot_path=None):
                 time.sleep(3)
 
 
-def dismiss_outdated_modal(driver, log_filename=None):
-    try:
-        proceed_buttons = driver.find_elements(
-            By.XPATH,
-            "//button[@data-bs-dismiss='modal' and normalize-space()='Proceed']",
-        )
-        for btn in proceed_buttons:
-            if btn.is_displayed():
-                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
-                time.sleep(0.2)
-                driver.execute_script("arguments[0].click();", btn)
-                if log_filename:
-                    log_live("Clicked 'Proceed' on Outdated Forecast Data modal.", log_filename)
-                time.sleep(0.5)
-                return True
-    except Exception as e:
+def call_webhook_async(log_filename: str | None = None) -> None:
+    if not WEBHOOK_URL:
+        msg = "Webhook skipped: WEBHOOK_URL not set"
         if log_filename:
-            log_live(f"Failed clicking 'Proceed' modal: {e}", log_filename)
-    return False
+            log_live(msg, log_filename)
+        else:
+            print(msg)
+        return
 
-
-def save_debug_screenshot(driver, tag, log_filename=None, include_state=True):
-    global shot_counter
-    shot_counter += 1
-    ts = datetime.now().strftime("%H%M%S")
-    path = os.path.join(SCREENSHOT_DIR, f"{shot_counter:02d}_{ts}_{tag}.png")
-
-    extra = ""
-    if include_state:
-        try:
-            tip = driver.find_element(By.ID, "map-tooltip-number").text.strip()
-            sub = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
-            extra = f" | url={driver.current_url} | tip={tip!r} | sub={sub!r}"
-        except Exception as e:
-            extra = f" | state_err={e}"
-
-    try:
-        driver.save_screenshot(path)
-        if log_filename:
-            log_live(f"Screenshot saved: {path}{extra}", log_filename)
-    except Exception as e:
-        if log_filename:
-            log_live(f"Screenshot failed ({tag}): {e}", log_filename)
-
-
-def wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=None):
-    if log_filename:
-        log_live("Waiting for tooltip and sublabel to populate...", log_filename)
-    start_time = time.time()
-    actions = ActionChains(driver)
-    while time.time() - start_time < timeout:
-        try:
-            dismiss_outdated_modal(driver, log_filename)
-            dx = random.randint(-50, 50)
-            dy = random.randint(-50, 50)
-            actions.move_to_element_with_offset(map_area, dx, dy).perform()
-            time.sleep(0.8)
-
-            tooltip_text = driver.find_element(By.ID, "map-tooltip-number").text.strip().replace(" in.", "")
-            sublabel_text = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
-
-            if tooltip_text != "" and sublabel_text != "":
-                if log_filename:
-                    log_live(f"Tooltip ready ({tooltip_text}) and Sublabel ready ({sublabel_text})", log_filename)
-                return True
-        except Exception:
-            dismiss_outdated_modal(driver, log_filename)
-            time.sleep(0.5)
-    if log_filename:
-        log_live("⚠️ Tooltip or Sublabel did not populate within timeout.", log_filename)
-    return False
-
-
-def collect_tooltip(driver, map_area, x_offset, y_offset, is_percent=False, log_filename=None):
-    actions = ActionChains(driver)
-    tooltip = ""
-    for attempt in range(5):
-        try:
-            dismiss_outdated_modal(driver, log_filename)
-            dx = random.randint(-5, 5)
-            dy = random.randint(-5, 5)
-            actions.move_to_element_with_offset(map_area, x_offset + dx, y_offset + dy).perform()
-            time.sleep(0.4)
-            tooltip = driver.find_element(By.ID, "map-tooltip-number").text.strip()
-            tooltip = tooltip.replace(" in.", "")
-            if is_percent:
-                tooltip = tooltip.replace("%", "")
-            if tooltip != "":
-                break
-        except Exception:
-            dismiss_outdated_modal(driver, log_filename)
-            time.sleep(0.3)
-    if tooltip == "":
-        save_debug_screenshot(driver, f"miss_{x_offset}_{y_offset}", log_filename)
-        tooltip = "999"
-    return tooltip
-
-
-def safe_float(value, default=999.0):
-    if not value:
-        return default
-    try:
-        if str(value).strip().upper() in ["T", "TRACE"]:
-            return 0.01
-        return float(value)
-    except ValueError:
-        return default
-
-
-def update_google_sheet(sheet, row_to_write):
-    existing_data = sheet.get_all_values()
-    if len(existing_data) > 1:
-        sheet.insert_row([""], 2)
-    sheet.update(values=[row_to_write], range_name="A2:AD2")
-
-
-def check_and_click_refresh(driver, log_filename):
-    dismiss_outdated_modal(driver, log_filename)
-    try:
-        buttons = driver.find_elements(By.ID, "refresh-button")
-        if not buttons:
-            log_live("Checked for refresh button: not present.", log_filename)
-            dismiss_outdated_modal(driver, log_filename)
-            return False
-
-        refresh_button = buttons[0]
-        displayed = refresh_button.is_displayed()
-        enabled = refresh_button.is_enabled()
-        log_live(f"Refresh button found (displayed={displayed}, enabled={enabled}).", log_filename)
-
-        if not displayed or not enabled:
-            dismiss_outdated_modal(driver, log_filename)
-            return False
-
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", refresh_button)
-        time.sleep(0.2)
-
-        try:
-            refresh_button.click()
-            log_live("Refresh button clicked via Selenium click().", log_filename)
-        except Exception as click_err:
-            log_live(f"Selenium click() failed ({click_err}); trying JS click.", log_filename)
-            driver.execute_script("arguments[0].click();", refresh_button)
-            log_live("Refresh button clicked via JS click().", log_filename)
-
-        time.sleep(10)
-        dismiss_outdated_modal(driver, log_filename)
-        return True
-    except Exception as e:
-        log_live(f"Error while checking/clicking refresh button: {e}", log_filename)
-        dismiss_outdated_modal(driver, log_filename)
-        return False
-
-
-def call_webhook_async(log_filename=None):
     payload = {"functionName": "checkAndNotify"}
 
-    def _send():
+    def _send() -> None:
         try:
-            requests.post(WEBHOOK_URL, json=payload, timeout=15)
+            requests.post(
+                WEBHOOK_URL,
+                json=payload,
+                headers={"User-Agent": USER_AGENT},
+                timeout=15,
+            )
         except requests.exceptions.ReadTimeout:
             pass
         except Exception as e:
@@ -302,237 +171,293 @@ def call_webhook_async(log_filename=None):
 
 
 # -----------------------------
-# MAIN FUNCTION
+# WPC PPP CYCLE & GEOTIFF HELPERS
 # -----------------------------
 
-def main():
-    start_time = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
-    log_filename = os.path.join(LOG_DIR, f"winter_check_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
-    log_live(f"Script started at: {start_time}", log_filename)
+def get_cycle(region: str = REGION, session: requests.Session | None = None) -> str:
+    client = session or requests
+    r = client.get(f"{PPP_BASE}/current_cycle_{region}.js", timeout=15)
+    r.raise_for_status()
+    m = re.search(r"window\.cycle\s*=\s*['\"](\d+)['\"]", r.text)
+    if not m:
+        raise ValueError("Could not parse window.cycle")
+    return m.group(1)
 
-    driver = None
 
-    try:
-        creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
-        client = gspread.authorize(creds)
+def parse_cycle_dt(cycle: str) -> datetime:
+    return datetime(
+        int(cycle[0:4]),
+        int(cycle[4:6]),
+        int(cycle[6:8]),
+        int(cycle[8:10]),
+        tzinfo=timezone.utc,
+    )
 
-        collected_data = {city["city_name"]: {} for city in CITIES}
-        current_datetime_display = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
 
-        # Global sublabel container - initialized empty so we look for it until we find it
-        expected_sublabel = ""
+def build_keys_and_times(cycle: str, region: str = REGION) -> dict[str, tuple[datetime, datetime]]:
+    cycle_dt = parse_cycle_dt(cycle)
+    cycle_hour_str = f"{cycle_dt.hour:02d}"
+    cycle_hour = cycle_dt.hour
+    offset = cycle_hour % 6
+    start = 6 - offset
+    is_shifted_group = cycle_hour in {6, 7, 8, 9, 10, 11, 18, 19, 20, 21}
 
-        chrome_options = Options()
-        chrome_options.add_argument("--window-size=2448,1500")
-        chrome_options.add_argument("--headless=new")
-        chrome_options.add_argument("--no-sandbox")
-        chrome_options.add_argument("--disable-dev-shm-usage")
-        chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-        chrome_options.add_argument("--enable-webgl")
-        chrome_options.add_argument("--enable-unsafe-swiftshader")
-        chrome_options.add_argument("--use-gl=angle")
-        chrome_options.add_argument("--use-angle=swiftshader")
-        chrome_options.add_argument("--ignore-gpu-blocklist")
-
-        driver = webdriver.Chrome(options=chrome_options)
-
-        # Apply stealth to hide automation fingerprints from CloudFront
-        stealth(
-            driver,
-            languages=["en-US", "en"],
-            vendor="Google Inc.",
-            platform="MacIntel",
-            webgl_vendor="Google Inc. (Google)",
-            renderer="ANGLE (Google, Vulkan 1.3.0 SwiftShader Device, SwiftShader driver)",
-            fix_hairline=True,
+    if region == "co":
+        if cycle_hour_str in {
+            "00", "01", "02", "03", "04", "05",
+            "11", "12", "13", "14", "15", "16", "17",
+            "22", "23",
+        }:
+            accum_periods = [6, 12, 24, 36, 48, 72]
+        else:
+            accum_periods = [6, 12, 24, 36, 48, 66]
+        end = (
+            (max(accum_periods) + 6 - offset)
+            if cycle_hour_str in {"11", "22", "23"}
+            else (max(accum_periods) - offset)
+        )
+    else:
+        if cycle_hour_str in {
+            "00", "01", "02", "03", "04", "05",
+            "13", "14", "15", "16", "17",
+            "22", "23",
+        }:
+            accum_periods = [6, 12, 24, 36, 48, 72]
+        elif cycle_hour_str in {"06", "07", "08", "09", "10", "11", "18", "19", "20", "21"}:
+            accum_periods = [6, 12, 24, 36, 48, 66]
+        else:
+            accum_periods = [6, 12, 24, 36, 48, 60]
+        end = (
+            (max(accum_periods) + 6 - offset)
+            if cycle_hour_str in {"22", "23"}
+            else (max(accum_periods) - offset)
         )
 
-        # Group cities by zoom zone to optimize page loads
-        cities_by_zoom = defaultdict(list)
+    target_first_step = (54 if is_shifted_group else 48) - offset
+    pairs: list[tuple[int, int]] = []
+    steps = (end - start) // 6 + 1
+    for i in range(steps):
+        f_step = start + i * 6
+        for period in accum_periods:
+            if period == 48:
+                if f_step >= target_first_step and ((f_step - target_first_step) % 12 == 0):
+                    pairs.append((period, f_step))
+            elif f_step >= period - offset:
+                pairs.append((period, f_step))
+    pairs.append((max(accum_periods), end))
+
+    out: dict[str, tuple[datetime, datetime]] = {}
+    for period, f_step in pairs:
+        key = f"{period:02d}f{f_step:03d}"
+        end_dt = cycle_dt + timedelta(hours=f_step)
+        start_dt = end_dt - timedelta(hours=period)
+        out[key] = (start_dt, end_dt)
+    return out
+
+
+def format_value(val: float, prefix: str, is_percent: bool) -> float | None:
+    if val is None or math.isnan(val) or val < 0:
+        return None
+    if is_percent:
+        return float(math.floor(val * 100))
+    if prefix == "pw":
+        return math.floor(val * 10) / 10
+    return math.floor(val * 100) / 100
+
+
+def fmt_et_short(dt: datetime) -> str:
+    et_dt = dt.astimezone(ET)
+    hour_12 = et_dt.strftime("%I").lstrip("0") or "12"
+    ampm = "a" if et_dt.hour < 12 else "p"
+    return f"{hour_12}{ampm} {et_dt:%a}"
+
+
+def sample_geotiff_for_cities(
+    step_label: str,
+    url: str,
+    cities: list[dict[str, Any]],
+    prefix: str,
+    is_percent: bool,
+    transformers: dict[str, Transformer],
+    log_filename: str,
+) -> dict[str, float]:
+    results: dict[str, float] = {c["city_name"]: 999.0 for c in cities}
+    t0 = time.monotonic()
+    log_live(f"STEP START: getting {step_label} -> {url}", log_filename)
+    try:
+        with rasterio.open(url) as src:
+            crs_key = str(src.crs) if src.crs else "EPSG:4326"
+            if src.crs and crs_key != "EPSG:4326":
+                if crs_key not in transformers:
+                    transformers[crs_key] = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
+                tr = transformers[crs_key]
+            else:
+                tr = None
+
+            t = src.transform
+            for city in cities:
+                lat, lon = city["lat"], city["lon"]
+                x, y = tr.transform(lon, lat) if tr else (lon, lat)
+                px = math.floor((x - t.c) / t.a)
+                py = math.floor((t.f - y) / (-t.e))
+
+                if not (0 <= px < src.width and 0 <= py < src.height):
+                    log_live(f"Out of bounds for {city['city_name']} ({px}, {py}) on {step_label}", log_filename)
+                    continue
+
+                raw = float(src.read(1, window=rasterio.windows.Window(px, py, 1, 1))[0, 0])
+                formatted = format_value(raw, prefix, is_percent)
+                if formatted is not None:
+                    results[city["city_name"]] = formatted
+        elapsed = time.monotonic() - t0
+        log_live(f"STEP DONE: {step_label} ({elapsed:.2f}s) -> {results}", log_filename)
+    except Exception as exc:
+        elapsed = time.monotonic() - t0
+        log_live(f"STEP FAIL: {step_label} ({elapsed:.2f}s) -> {exc}", log_filename)
+    return results
+
+
+def update_google_sheet(sheet: gspread.Worksheet, row_to_write: list[Any]) -> None:
+    existing_data = sheet.get_all_values()
+    if len(existing_data) > 1:
+        sheet.insert_row([""], 2)
+    sheet.update(values=[row_to_write], range_name="A2:AD2")
+
+
+# -----------------------------
+# MAIN
+# -----------------------------
+
+def main(dry_run: bool = False) -> None:
+    start_dt_et = datetime.now(ET)
+    start_time = start_dt_et.strftime("%Y-%m-%d %H:%M:%S")
+    log_filename = os.path.join(LOG_DIR, f"winter_check_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+    log_live(f"Script started at: {start_time} (dry_run={dry_run})", log_filename)
+    log_live("Custom User-Agent configured", log_filename)
+
+    try:
+        log_live("STEP START: fetching active WPC PPP cycle", log_filename)
+        with requests.Session() as session:
+            session.headers.update({"User-Agent": USER_AGENT})
+            cycle = get_cycle(REGION, session=session)
+
+        fcst_times = build_keys_and_times(cycle, REGION)
+        max_accum = max(int(k.split("f")[0]) for k in fcst_times)
+        key = sorted(k for k in fcst_times if k.startswith(f"{max_accum:02d}f"))[-1]
+        _, fhour = map(int, key.split("f"))
+        valid_start_utc, valid_end_utc = fcst_times[key]
+
+        final_sublabel = f"{fmt_et_short(valid_start_utc)} \u2013 {fmt_et_short(valid_end_utc)}"
+        log_live(f"STEP DONE: cycle={cycle}, key={key}, sublabel={final_sublabel}", log_filename)
+
+        collected_data: dict[str, dict[str, float]] = defaultdict(dict)
+        transformers: dict[str, Transformer] = {}
+
+        gdal_env = rasterio.Env(
+            GDAL_HTTP_USER_AGENT=USER_AGENT,
+            GDAL_HTTP_TIMEOUT="20",
+            GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+        )
+
+        with gdal_env:
+            # Scenarios: Snow, Ice, PQPF
+            for layer_name, prefix in PTYPE_PREFIX.items():
+                for scenario_name, code in SCENARIOS:
+                    step_label = f"{layer_name} {scenario_name.replace('_', ' ')}"
+                    url = (
+                        f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
+                        f"ppp_ndfd_{REGION}_{prefix}{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
+                    )
+                    vals = sample_geotiff_for_cities(
+                        step_label, url, CITIES, prefix, False, transformers, log_filename
+                    )
+                    for city_name, val in vals.items():
+                        collected_data[city_name][f"{layer_name}_{scenario_name}"] = val
+
+            # Snow exceedances
+            for exc_key, code in EXCEEDANCE_CODES:
+                exc_label = f"snow exceed {exc_key.replace('p', '.')}in"
+                url = (
+                    f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
+                    f"ppp_ndfd_{REGION}_pw{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
+                )
+                vals = sample_geotiff_for_cities(
+                    exc_label, url, CITIES, "pw", True, transformers, log_filename
+                )
+                for city_name, val in vals.items():
+                    collected_data[city_name][f"snow_exceed_{exc_key}"] = val
+
+        end_time = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S")
+        current_datetime_display = start_time
+
+        log_live("STEP START: assembling A2:AD2 rows for all cities", log_filename)
+        rows_by_city: dict[str, list[Any]] = {}
         for city in CITIES:
-            cities_by_zoom[city["zoom"]].append(city)
-
-        # Loop through each regional map view required
-        for zoom_param, regional_cities in cities_by_zoom.items():
-            target_url = BASE_MAP_URL.format(zoom_param=zoom_param)
-            log_live(f"Navigating to regional map URL: {target_url}", log_filename)
-            driver.get(target_url)
-            time.sleep(5)
-            save_debug_screenshot(driver, f"{zoom_param}_01_initial_load", log_filename)
-
-            dismiss_outdated_modal(driver, log_filename)
-            check_and_click_refresh(driver, log_filename)
-            save_debug_screenshot(driver, f"{zoom_param}_02_after_refresh", log_filename)
-            map_area = driver.find_element(By.ID, "map")
-
-            # --- Collect Snow, Ice, PQPF ---
-            for layer in LAYERS:
-                dismiss_outdated_modal(driver, log_filename)
-                driver.find_element(By.CSS_SELECTOR, f"a[value='{layer['value']}']").click()
-                log_live(f"[{zoom_param}] Clicked {layer['name']} layer", log_filename)
-                time.sleep(6)
-
-                if check_and_click_refresh(driver, log_filename):
-                    dismiss_outdated_modal(driver, log_filename)
-                    driver.find_element(By.CSS_SELECTOR, f"a[value='{layer['value']}']").click()
-                    log_live(f"[{zoom_param}] Re-clicked {layer['name']} layer after refresh", log_filename)
-                    time.sleep(6)
-
-                save_debug_screenshot(driver, f"{zoom_param}_03_layer_{layer['prefix']}", log_filename)
-
-                for scenario in SCENARIOS:
-                    dismiss_outdated_modal(driver, log_filename)
-                    driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
-                    log_live(f"[{zoom_param}] {layer['name']} - switched to scenario: {scenario}", log_filename)
-                    time.sleep(2)
-
-                    if check_and_click_refresh(driver, log_filename):
-                        dismiss_outdated_modal(driver, log_filename)
-                        driver.find_element(By.CSS_SELECTOR, f"a[value='{scenario}']").click()
-                        log_live(f"[{zoom_param}] Re-clicked scenario {scenario} after refresh", log_filename)
-                        time.sleep(6)
-
-                    if scenario == "low_end":
-                        save_debug_screenshot(driver, f"{zoom_param}_04_{layer['prefix']}_{scenario}", log_filename)
-
-                    wait_for_tooltip_data(driver, map_area, timeout=120, log_filename=log_filename)
-
-                    # Only parse the DOM if we haven't found a sublabel text block yet
-                    if not expected_sublabel:
-                        try:
-                            parsed_label = driver.find_element(By.ID, "map-tooltip-sublabel").text.strip()
-                            if parsed_label != "":
-                                expected_sublabel = parsed_label
-                                log_live(
-                                    f"Successfully locked expected sublabel text: '{expected_sublabel}' (Parsing stopped for future loops)",
-                                    log_filename,
-                                )
-                        except Exception:
-                            pass
-
-                    # Only iterate over cities belonging to the current zoom region
-                    for city in regional_cities:
-                        tooltip = collect_tooltip(
-                            driver,
-                            map_area,
-                            city["x_offset"],
-                            city["y_offset"],
-                            log_filename=log_filename,
-                        )
-                        collected_data[city["city_name"]][f"{layer['prefix']}_{scenario}"] = tooltip
-                        log_live(f"{city['city_name']} {layer['name']} {scenario} collected: {tooltip}", log_filename)
-
-            # --- Snow exceedances ---
-            dismiss_outdated_modal(driver, log_filename)
-            driver.find_element(By.CSS_SELECTOR, "a[value='prob_sn']").click()
-            log_live(f"[{zoom_param}] Clicked Snow layer for exceedances", log_filename)
-            time.sleep(3)
-            map_area = driver.find_element(By.ID, "map")
-
-            for value in EXCEEDANCE_VALUES:
-                try:
-                    dismiss_outdated_modal(driver, log_filename)
-                    driver.find_element(By.CSS_SELECTOR, f"a[value='{value}']").click()
-                    log_live(f"[{zoom_param}] Clicked Snow exceedance {value}", log_filename)
-                    time.sleep(2)
-
-                    if check_and_click_refresh(driver, log_filename):
-                        dismiss_outdated_modal(driver, log_filename)
-                        driver.find_element(By.CSS_SELECTOR, f"a[value='{value}']").click()
-                        log_live(f"[{zoom_param}] Re-clicked Snow exceedance {value} after refresh", log_filename)
-                        time.sleep(6)
-
-                    wait_for_tooltip_data(driver, map_area, timeout=60, log_filename=log_filename)
-
-                    # Only iterate over cities belonging to the current zoom region
-                    for city in regional_cities:
-                        tooltip = collect_tooltip(
-                            driver,
-                            map_area,
-                            city["x_offset"],
-                            city["y_offset"],
-                            is_percent=True,
-                            log_filename=log_filename,
-                        )
-                        collected_data[city["city_name"]][f"snow_exceed_{value}"] = tooltip
-                        log_live(f"{city['city_name']} Snow exceed {value} collected: {tooltip}", log_filename)
-                except Exception as e:
-                    log_live(f"Failed to collect Snow exceedance {value} for region {zoom_param}: {e}", log_filename)
-
-        end_time = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
-        log_live(f"Script processing ended at: {end_time}", log_filename)
-
-        # Fallback if no sublabel string was extracted across any maps
-        final_sublabel = expected_sublabel if expected_sublabel else "Unknown Period"
-
-        # --- Update Google Sheets ---
-        for city in CITIES:
-            sheet = client.open_by_url(SPREADSHEET_URL).worksheet(city["sheet_name"])
             c_data = collected_data[city["city_name"]]
-
-            row_to_write = [
+            rows_by_city[city["sheet_name"]] = [
                 current_datetime_display,
                 final_sublabel,
-                # Snow (C:H) -> low, p25, p50, p75, high, expected
-                safe_float(c_data.get("snow_low_end")),
-                safe_float(c_data.get("snow_p25")),
-                safe_float(c_data.get("snow_p50")),
-                safe_float(c_data.get("snow_p75")),
-                safe_float(c_data.get("snow_high_end")),
-                safe_float(c_data.get("snow_expected")),
-                # Ice (I:N) -> low, p25, p50, p75, high, expected
-                safe_float(c_data.get("ice_low_end")),
-                safe_float(c_data.get("ice_p25")),
-                safe_float(c_data.get("ice_p50")),
-                safe_float(c_data.get("ice_p75")),
-                safe_float(c_data.get("ice_high_end")),
-                safe_float(c_data.get("ice_expected")),
-                # PQPF (O:T) -> low, p25, p50, p75, high, expected
-                safe_float(c_data.get("pqpf_low_end")),
-                safe_float(c_data.get("pqpf_p25")),
-                safe_float(c_data.get("pqpf_p50")),
-                safe_float(c_data.get("pqpf_p75")),
-                safe_float(c_data.get("pqpf_high_end")),
-                safe_float(c_data.get("pqpf_expected")),
-                # Snow exceedances (U:AB)
-                safe_float(c_data.get("snow_exceed_0p10")),
-                safe_float(c_data.get("snow_exceed_1p00")),
-                safe_float(c_data.get("snow_exceed_2p00")),
-                safe_float(c_data.get("snow_exceed_4p00")),
-                safe_float(c_data.get("snow_exceed_6p00")),
-                safe_float(c_data.get("snow_exceed_8p00")),
-                safe_float(c_data.get("snow_exceed_12p0")),
-                safe_float(c_data.get("snow_exceed_18p0")),
-                # Start / End time (AC:AD)
+                c_data.get("snow_low_end", 999.0),
+                c_data.get("snow_p25", 999.0),
+                c_data.get("snow_p50", 999.0),
+                c_data.get("snow_p75", 999.0),
+                c_data.get("snow_high_end", 999.0),
+                c_data.get("snow_expected", 999.0),
+                c_data.get("ice_low_end", 999.0),
+                c_data.get("ice_p25", 999.0),
+                c_data.get("ice_p50", 999.0),
+                c_data.get("ice_p75", 999.0),
+                c_data.get("ice_high_end", 999.0),
+                c_data.get("ice_expected", 999.0),
+                c_data.get("pqpf_low_end", 999.0),
+                c_data.get("pqpf_p25", 999.0),
+                c_data.get("pqpf_p50", 999.0),
+                c_data.get("pqpf_p75", 999.0),
+                c_data.get("pqpf_high_end", 999.0),
+                c_data.get("pqpf_expected", 999.0),
+                c_data.get("snow_exceed_0p10", 999.0),
+                c_data.get("snow_exceed_1p00", 999.0),
+                c_data.get("snow_exceed_2p00", 999.0),
+                c_data.get("snow_exceed_4p00", 999.0),
+                c_data.get("snow_exceed_6p00", 999.0),
+                c_data.get("snow_exceed_8p00", 999.0),
+                c_data.get("snow_exceed_12p0", 999.0),
+                c_data.get("snow_exceed_18p0", 999.0),
                 start_time,
                 end_time,
             ]
-            update_google_sheet(sheet, row_to_write)
-            log_live(f"Updated Google Sheet for {city['city_name']}", log_filename)
+        log_live("STEP DONE: rows assembled", log_filename)
 
-        # --- Call Webhook ---
-        call_webhook_async(log_filename)
+        if dry_run:
+            for sheet_name, row in rows_by_city.items():
+                log_live(f"[DRY RUN] {sheet_name}: {row}", log_filename)
+        else:
+            log_live("STEP START: authenticating Google Sheets client", log_filename)
+            creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
+            client = gspread.authorize(creds)
+            spreadsheet = client.open_by_key(WINTER_CHECK_SHEET_ID)
+
+            for city in CITIES:
+                sheet_name = city["sheet_name"]
+                log_live(f"STEP START: updating Google Sheet tab {sheet_name}", log_filename)
+                sheet = spreadsheet.worksheet(sheet_name)
+                update_google_sheet(sheet, rows_by_city[sheet_name])
+                log_live(f"STEP DONE: updated Google Sheet tab {sheet_name}", log_filename)
+
+            log_live("STEP START: triggering Apps Script webhook", log_filename)
+            call_webhook_async(log_filename)
+
+        log_live(f"Script processing ended at: {end_time}", log_filename)
 
     except Exception:
-        screenshot_path = os.path.join(SCREENSHOT_DIR, f"winter_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
-        saved_screenshot = None
-        if driver:
-            try:
-                driver.save_screenshot(screenshot_path)
-                saved_screenshot = screenshot_path
-                log_live(f"Saved screenshot: {screenshot_path}", log_filename)
-            except Exception as se:
-                log_live(f"Failed to capture screenshot: {se}", log_filename)
-
         log_content = traceback.format_exc()
         log_live(f"Unhandled exception:\n{log_content}", log_filename)
-        send_error_email(log_content, saved_screenshot)
+        send_error_email(log_content, log_filename)
         raise
-
-    finally:
-        if driver:
-            driver.quit()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="WPC PPP GeoTIFF winter check")
+    parser.add_argument("--dry-run", action="store_true", help="Sample GeoTIFFs and print rows without updating Sheets or webhook")
+    args = parser.parse_args()
+    main(dry_run=args.dry_run)
