@@ -27,14 +27,14 @@ import requests
 # CONFIG
 # -----------------------------
 
-DEFAULT_SHEET_ID = "1Rvtty87YjHeyfTikr9mPSNeJypkf-Ks-IQk50xiPhSM"
-DEFAULT_WEBHOOK_URL = (
-    "https://script.google.com/macros/s/"
-    "AKfycbzw8urLAI5RJNHsixvaQfRwKe-LBD2OwhXZJh8QBZkcPBZ8Y__5tcE6M7fnywm3N5NsMg/exec"
-)
+SHEET_ID = os.environ["SHEET_ID"]
+WEBHOOK_URL = os.environ["WEBHOOK_URL"]
+SPREADSHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
 
-SHEET_ID = (os.getenv("SHEET_ID") or "").strip() or DEFAULT_SHEET_ID
-WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
+USER_AGENT = os.getenv(
+    "WPC_USER_AGENT",
+    "wpc-ppp-geotiff-checker/1.0 (github-actions)",
+)
 
 LOG_DIR = "logs"
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -46,7 +46,6 @@ GOOGLE_SCOPES = [
 
 PPP_BASE = "https://www.wpc.ncep.noaa.gov/Prob_Precip"
 REGION = "co"
-USER_AGENT = "weatherspyer-ppp-client/1.0"
 
 CITIES = [
     {"city_name": "Conneaut", "sheet_name": "Conneaut", "lat": 41.87034773138806, "lon": -80.60000448519963},
@@ -81,14 +80,10 @@ PTYPE_PREFIX = {
     "pqpf": "pp",
 }
 
-SENDER_EMAIL = (os.getenv("EMAIL_USER") or "").strip()
-EMAIL_PASSWORD = (os.getenv("EMAIL_PASS") or "").strip()
-RECIPIENT_EMAIL = (os.getenv("EMAIL_RECIPIENT") or "").strip()
+SENDER_EMAIL = os.getenv("EMAIL_USER")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASS")
+RECIPIENT_EMAIL = os.getenv("EMAIL_RECIPIENT")
 ET = ZoneInfo("America/New_York")
-
-
-class GeoTIFFBlockedError(RuntimeError):
-    """Raised when one or more GeoTIFF requests are blocked/throttled (HTTP 403/429)."""
 
 
 # -----------------------------
@@ -103,11 +98,7 @@ def log_live(message: str, log_filename: str) -> None:
         log_file.write(line + "\n")
 
 
-def send_error_email(
-    log_content: str,
-    log_filename: str | None = None,
-    subject: str = "Winter Check Script Failed",
-) -> None:
+def send_error_email(log_content: str, log_filename: str | None = None) -> None:
     if not SENDER_EMAIL or not EMAIL_PASSWORD or not RECIPIENT_EMAIL:
         print("Error email skipped: EMAIL_USER, EMAIL_PASS, or EMAIL_RECIPIENT not set.")
         return
@@ -115,7 +106,7 @@ def send_error_email(
     msg = MIMEMultipart()
     msg["From"] = SENDER_EMAIL
     msg["To"] = RECIPIENT_EMAIL
-    msg["Subject"] = subject
+    msg["Subject"] = "Winter Check Script Failed"
     msg.attach(MIMEText(f"The script encountered an error:\n\n{log_content}", "plain"))
 
     if log_filename and os.path.exists(log_filename):
@@ -144,19 +135,16 @@ def send_error_email(
 
 
 def call_webhook_async(log_filename: str | None = None) -> None:
-    if not WEBHOOK_URL:
-        msg = "Webhook skipped: WEBHOOK_URL is empty."
-        if log_filename:
-            log_live(msg, log_filename)
-        else:
-            print(msg)
-        return
-
     payload = {"functionName": "checkAndNotify"}
 
     def _send() -> None:
         try:
-            requests.post(WEBHOOK_URL, json=payload, timeout=15)
+            requests.post(
+                WEBHOOK_URL,
+                json=payload,
+                headers={"User-Agent": USER_AGENT},
+                timeout=15,
+            )
         except requests.exceptions.ReadTimeout:
             pass
         except Exception as e:
@@ -182,8 +170,6 @@ def call_webhook_async(log_filename: str | None = None) -> None:
 def get_cycle(region: str = REGION, session: requests.Session | None = None) -> str:
     client = session or requests
     r = client.get(f"{PPP_BASE}/current_cycle_{region}.js", timeout=15)
-    if r.status_code in (403, 429):
-        raise GeoTIFFBlockedError(f"Cycle check blocked with HTTP {r.status_code} on current_cycle_{region}.js")
     r.raise_for_status()
     m = re.search(r"window\.cycle\s*=\s*['\"](\d+)['\"]", r.text)
     if not m:
@@ -279,41 +265,19 @@ def fmt_et_short(dt: datetime) -> str:
     return f"{hour_12}{ampm} {et_dt:%a}"
 
 
-def probe_geotiff_status(url: str, session: requests.Session) -> int:
-    """Return HTTP status code for a GeoTIFF URL, avoiding false 405s."""
-    resp = session.head(url, timeout=15, allow_redirects=True)
-    if resp.status_code == 405:
-        with session.get(url, timeout=15, stream=True, headers={"Range": "bytes=0-1023"}) as r:
-            return r.status_code
-    return resp.status_code
-
-
 def sample_geotiff_for_cities(
+    step_label: str,
     url: str,
     cities: list[dict[str, Any]],
     prefix: str,
     is_percent: bool,
     transformers: dict[str, Transformer],
-    session: requests.Session,
-    blocked_events: list[tuple[int, str]],
-    missing_events: list[tuple[int, str]],
     log_filename: str,
 ) -> dict[str, float]:
     results: dict[str, float] = {c["city_name"]: 999.0 for c in cities}
+    t0 = time.monotonic()
+    log_live(f"STEP START: getting {step_label} -> {url}", log_filename)
     try:
-        status_code = probe_geotiff_status(url, session)
-        if status_code in (403, 429):
-            blocked_events.append((status_code, url))
-            log_live(f"[BLOCKED HTTP {status_code}] GeoTIFF access denied/throttled: {url}", log_filename)
-            return results
-        if status_code == 404:
-            missing_events.append((status_code, url))
-            log_live(f"[MISSING HTTP 404] GeoTIFF not published: {url}", log_filename)
-            return results
-        if status_code >= 400:
-            log_live(f"[HTTP {status_code}] Unexpected status for GeoTIFF: {url}", log_filename)
-            return results
-
         with rasterio.open(url) as src:
             crs_key = str(src.crs) if src.crs else "EPSG:4326"
             if src.crs and crs_key != "EPSG:4326":
@@ -331,24 +295,18 @@ def sample_geotiff_for_cities(
                 py = math.floor((t.f - y) / (-t.e))
 
                 if not (0 <= px < src.width and 0 <= py < src.height):
-                    log_live(f"Out of bounds for {city['city_name']} ({px}, {py}) on {url}", log_filename)
+                    log_live(f"Out of bounds for {city['city_name']} ({px}, {py}) on {step_label}", log_filename)
                     continue
 
                 raw = float(src.read(1, window=rasterio.windows.Window(px, py, 1, 1))[0, 0])
                 formatted = format_value(raw, prefix, is_percent)
                 if formatted is not None:
                     results[city["city_name"]] = formatted
+        elapsed = time.monotonic() - t0
+        log_live(f"STEP DONE: {step_label} ({elapsed:.2f}s) -> {results}", log_filename)
     except Exception as exc:
-        msg = str(exc)
-        if "403" in msg or "429" in msg:
-            code = 429 if "429" in msg else 403
-            blocked_events.append((code, url))
-            log_live(f"[BLOCKED HTTP {code}] {url}: {exc}", log_filename)
-        elif "404" in msg:
-            missing_events.append((404, url))
-            log_live(f"[MISSING HTTP 404] {url}: {exc}", log_filename)
-        else:
-            log_live(f"Failed sampling GeoTIFF {url}: {exc}", log_filename)
+        elapsed = time.monotonic() - t0
+        log_live(f"STEP FAIL: {step_label} ({elapsed:.2f}s) -> {exc}", log_filename)
     return results
 
 
@@ -368,77 +326,64 @@ def main(dry_run: bool = False) -> None:
     start_time = start_dt_et.strftime("%Y-%m-%d %H:%M:%S")
     log_filename = os.path.join(LOG_DIR, f"winter_check_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
     log_live(f"Script started at: {start_time} (dry_run={dry_run})", log_filename)
+    log_live("Custom User-Agent configured", log_filename)
 
     try:
+        log_live("STEP START: fetching active WPC PPP cycle", log_filename)
         with requests.Session() as session:
             session.headers.update({"User-Agent": USER_AGENT})
             cycle = get_cycle(REGION, session=session)
 
-            fcst_times = build_keys_and_times(cycle, REGION)
-            max_accum = max(int(k.split("f")[0]) for k in fcst_times)
-            key = sorted(k for k in fcst_times if k.startswith(f"{max_accum:02d}f"))[-1]
-            _, fhour = map(int, key.split("f"))
-            valid_start_utc, valid_end_utc = fcst_times[key]
+        fcst_times = build_keys_and_times(cycle, REGION)
+        max_accum = max(int(k.split("f")[0]) for k in fcst_times)
+        key = sorted(k for k in fcst_times if k.startswith(f"{max_accum:02d}f"))[-1]
+        _, fhour = map(int, key.split("f"))
+        valid_start_utc, valid_end_utc = fcst_times[key]
 
-            final_sublabel = f"{fmt_et_short(valid_start_utc)} \u2013 {fmt_et_short(valid_end_utc)}"
-            log_live(f"Using cycle={cycle}, key={key}, sublabel={final_sublabel}", log_filename)
+        final_sublabel = f"{fmt_et_short(valid_start_utc)} \u2013 {fmt_et_short(valid_end_utc)}"
+        log_live(f"STEP DONE: cycle={cycle}, key={key}, sublabel={final_sublabel}", log_filename)
 
-            collected_data: dict[str, dict[str, float]] = defaultdict(dict)
-            transformers: dict[str, Transformer] = {}
-            blocked_events: list[tuple[int, str]] = []
-            missing_events: list[tuple[int, str]] = []
+        collected_data: dict[str, dict[str, float]] = defaultdict(dict)
+        transformers: dict[str, Transformer] = {}
 
+        gdal_env = rasterio.Env(
+            GDAL_HTTP_USER_AGENT=USER_AGENT,
+            GDAL_HTTP_TIMEOUT="20",
+            GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+        )
+
+        with gdal_env:
             # Scenarios: Snow, Ice, PQPF
             for layer_name, prefix in PTYPE_PREFIX.items():
                 for scenario_name, code in SCENARIOS:
+                    step_label = f"{layer_name} {scenario_name.replace('_', ' ')}"
                     url = (
                         f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
                         f"ppp_ndfd_{REGION}_{prefix}{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
                     )
                     vals = sample_geotiff_for_cities(
-                        url, CITIES, prefix, False, transformers, session,
-                        blocked_events, missing_events, log_filename,
+                        step_label, url, CITIES, prefix, False, transformers, log_filename
                     )
                     for city_name, val in vals.items():
                         collected_data[city_name][f"{layer_name}_{scenario_name}"] = val
-                    log_live(f"{layer_name} {scenario_name} sampled: {vals}", log_filename)
 
             # Snow exceedances
             for exc_key, code in EXCEEDANCE_CODES:
+                exc_label = f"snow exceed {exc_key.replace('p', '.')}in"
                 url = (
                     f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
                     f"ppp_ndfd_{REGION}_pw{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
                 )
                 vals = sample_geotiff_for_cities(
-                    url, CITIES, "pw", True, transformers, session,
-                    blocked_events, missing_events, log_filename,
+                    exc_label, url, CITIES, "pw", True, transformers, log_filename
                 )
                 for city_name, val in vals.items():
                     collected_data[city_name][f"snow_exceed_{exc_key}"] = val
-                log_live(f"snow exceed {exc_key} sampled: {vals}", log_filename)
-
-        log_live(
-            f"Fetch summary: {len(blocked_events)} blocked (403/429), {len(missing_events)} missing (404).",
-            log_filename,
-        )
-
-        if blocked_events:
-            summary_lines = [f"HTTP {code}: {url}" for code, url in blocked_events]
-            if missing_events:
-                summary_lines.append("")
-                summary_lines.append("Also missing (HTTP 404):")
-                summary_lines.extend(f"HTTP {code}: {url}" for code, url in missing_events)
-            summary = "\n".join(summary_lines)
-            send_error_email(
-                f"Detected {len(blocked_events)} HTTP 403/429 block(s) during cycle {cycle} [{key}]:\n\n{summary}",
-                log_filename=log_filename,
-                subject="Winter Check Script Blocked (HTTP 403/429)",
-            )
-            raise GeoTIFFBlockedError(f"Blocked on {len(blocked_events)} GeoTIFF request(s) (HTTP 403/429).")
 
         end_time = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S")
         current_datetime_display = start_time
 
+        log_live("STEP START: assembling A2:AD2 rows for all cities", log_filename)
         rows_by_city: dict[str, list[Any]] = {}
         for city in CITIES:
             c_data = collected_data[city["city_name"]]
@@ -474,43 +419,38 @@ def main(dry_run: bool = False) -> None:
                 start_time,
                 end_time,
             ]
+        log_live("STEP DONE: rows assembled", log_filename)
 
         if dry_run:
             for sheet_name, row in rows_by_city.items():
                 log_live(f"[DRY RUN] {sheet_name}: {row}", log_filename)
         else:
-            if not SHEET_ID:
-                raise ValueError("SHEET_ID is empty.")
+            log_live("STEP START: authenticating Google Sheets client", log_filename)
             creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
             client = gspread.authorize(creds)
-            spreadsheet = client.open_by_key(SHEET_ID)
+            spreadsheet = client.open_by_url(SPREADSHEET_URL)
 
             for city in CITIES:
-                sheet = spreadsheet.worksheet(city["sheet_name"])
-                update_google_sheet(sheet, rows_by_city[city["sheet_name"]])
-                log_live(f"Updated Google Sheet for {city['city_name']}", log_filename)
+                sheet_name = city["sheet_name"]
+                log_live(f"STEP START: updating Google Sheet tab {sheet_name}", log_filename)
+                sheet = spreadsheet.worksheet(sheet_name)
+                update_google_sheet(sheet, rows_by_city[sheet_name])
+                log_live(f"STEP DONE: updated Google Sheet tab {sheet_name}", log_filename)
 
+            log_live("STEP START: triggering Apps Script webhook", log_filename)
             call_webhook_async(log_filename)
 
         log_live(f"Script processing ended at: {end_time}", log_filename)
 
-    except GeoTIFFBlockedError:
-        log_content = traceback.format_exc()
-        log_live(f"Blocked exception:\n{log_content}", log_filename)
-        raise
     except Exception:
         log_content = traceback.format_exc()
         log_live(f"Unhandled exception:\n{log_content}", log_filename)
-        send_error_email(log_content, log_filename=log_filename, subject="Winter Check Script Failed")
+        send_error_email(log_content, log_filename)
         raise
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="WPC PPP GeoTIFF winter check")
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Sample GeoTIFFs and print rows without updating Sheets or webhook",
-    )
+    parser.add_argument("--dry-run", action="store_true", help="Sample GeoTIFFs and print rows without updating Sheets or webhook")
     args = parser.parse_args()
     main(dry_run=args.dry_run)
