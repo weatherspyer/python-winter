@@ -33,6 +33,8 @@ jobs:
         run: echo "${{ secrets.GOOGLE_SHEETS_CREDENTIALS }}" | base64 --decode > credentials.json
 
       - name: Run Winter Threat Script (with retry and live logs)
+        env:
+          THREAT_WEBHOOK_URL: ${{ secrets.THREAT_WEBHOOK_URL }}
         run: |
           success=0
           for i in 1 2 3; do
