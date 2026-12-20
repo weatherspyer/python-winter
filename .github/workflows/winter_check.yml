@@ -45,6 +45,7 @@ jobs:
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WPC_USER_AGENT: ${{ secrets.WPC_USER_AGENT }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
