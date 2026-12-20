@@ -27,9 +27,13 @@ import requests
 # CONFIG
 # -----------------------------
 
-SHEET_ID = os.environ["SHEET_ID"]
-WEBHOOK_URL = os.environ["WEBHOOK_URL"]
-SPREADSHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
+WINTER_CHECK_SHEET_ID = "1Rvtty87YjHeyfTikr9mPSNeJypkf-Ks-IQk50xiPhSM"
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+
+USER_AGENT = os.getenv(
+    "WPC_USER_AGENT",
+    "wpc-ppp-geotiff-checker/1.0 (github-actions)",
+)
 
 LOG_DIR = "logs"
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -130,11 +134,24 @@ def send_error_email(log_content: str, log_filename: str | None = None) -> None:
 
 
 def call_webhook_async(log_filename: str | None = None) -> None:
+    if not WEBHOOK_URL:
+        msg = "Webhook skipped: WEBHOOK_URL not set"
+        if log_filename:
+            log_live(msg, log_filename)
+        else:
+            print(msg)
+        return
+
     payload = {"functionName": "checkAndNotify"}
 
     def _send() -> None:
         try:
-            requests.post(WEBHOOK_URL, json=payload, timeout=15)
+            requests.post(
+                WEBHOOK_URL,
+                json=payload,
+                headers={"User-Agent": USER_AGENT},
+                timeout=15,
+            )
         except requests.exceptions.ReadTimeout:
             pass
         except Exception as e:
@@ -256,6 +273,7 @@ def fmt_et_short(dt: datetime) -> str:
 
 
 def sample_geotiff_for_cities(
+    step_label: str,
     url: str,
     cities: list[dict[str, Any]],
     prefix: str,
@@ -264,6 +282,8 @@ def sample_geotiff_for_cities(
     log_filename: str,
 ) -> dict[str, float]:
     results: dict[str, float] = {c["city_name"]: 999.0 for c in cities}
+    t0 = time.monotonic()
+    log_live(f"STEP START: getting {step_label} -> {url}", log_filename)
     try:
         with rasterio.open(url) as src:
             crs_key = str(src.crs) if src.crs else "EPSG:4326"
@@ -282,15 +302,18 @@ def sample_geotiff_for_cities(
                 py = math.floor((t.f - y) / (-t.e))
 
                 if not (0 <= px < src.width and 0 <= py < src.height):
-                    log_live(f"Out of bounds for {city['city_name']} ({px}, {py}) on {url}", log_filename)
+                    log_live(f"Out of bounds for {city['city_name']} ({px}, {py}) on {step_label}", log_filename)
                     continue
 
                 raw = float(src.read(1, window=rasterio.windows.Window(px, py, 1, 1))[0, 0])
                 formatted = format_value(raw, prefix, is_percent)
                 if formatted is not None:
                     results[city["city_name"]] = formatted
+        elapsed = time.monotonic() - t0
+        log_live(f"STEP DONE: {step_label} ({elapsed:.2f}s) -> {results}", log_filename)
     except Exception as exc:
-        log_live(f"Failed sampling GeoTIFF {url}: {exc}", log_filename)
+        elapsed = time.monotonic() - t0
+        log_live(f"STEP FAIL: {step_label} ({elapsed:.2f}s) -> {exc}", log_filename)
     return results
 
 
@@ -310,10 +333,12 @@ def main(dry_run: bool = False) -> None:
     start_time = start_dt_et.strftime("%Y-%m-%d %H:%M:%S")
     log_filename = os.path.join(LOG_DIR, f"winter_check_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
     log_live(f"Script started at: {start_time} (dry_run={dry_run})", log_filename)
+    log_live("Custom User-Agent configured", log_filename)
 
     try:
+        log_live("STEP START: fetching active WPC PPP cycle", log_filename)
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "weatherspyer-ppp-client/1.0"})
+            session.headers.update({"User-Agent": USER_AGENT})
             cycle = get_cycle(REGION, session=session)
 
         fcst_times = build_keys_and_times(cycle, REGION)
@@ -323,37 +348,49 @@ def main(dry_run: bool = False) -> None:
         valid_start_utc, valid_end_utc = fcst_times[key]
 
         final_sublabel = f"{fmt_et_short(valid_start_utc)} \u2013 {fmt_et_short(valid_end_utc)}"
-        log_live(f"Using cycle={cycle}, key={key}, sublabel={final_sublabel}", log_filename)
+        log_live(f"STEP DONE: cycle={cycle}, key={key}, sublabel={final_sublabel}", log_filename)
 
         collected_data: dict[str, dict[str, float]] = defaultdict(dict)
         transformers: dict[str, Transformer] = {}
 
-        # Scenarios: Snow, Ice, PQPF
-        for layer_name, prefix in PTYPE_PREFIX.items():
-            for scenario_name, code in SCENARIOS:
+        gdal_env = rasterio.Env(
+            GDAL_HTTP_USER_AGENT=USER_AGENT,
+            GDAL_HTTP_TIMEOUT="20",
+            GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+        )
+
+        with gdal_env:
+            # Scenarios: Snow, Ice, PQPF
+            for layer_name, prefix in PTYPE_PREFIX.items():
+                for scenario_name, code in SCENARIOS:
+                    step_label = f"{layer_name} {scenario_name.replace('_', ' ')}"
+                    url = (
+                        f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
+                        f"ppp_ndfd_{REGION}_{prefix}{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
+                    )
+                    vals = sample_geotiff_for_cities(
+                        step_label, url, CITIES, prefix, False, transformers, log_filename
+                    )
+                    for city_name, val in vals.items():
+                        collected_data[city_name][f"{layer_name}_{scenario_name}"] = val
+
+            # Snow exceedances
+            for exc_key, code in EXCEEDANCE_CODES:
+                exc_label = f"snow exceed {exc_key.replace('p', '.')}in"
                 url = (
                     f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
-                    f"ppp_ndfd_{REGION}_{prefix}{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
+                    f"ppp_ndfd_{REGION}_pw{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
                 )
-                vals = sample_geotiff_for_cities(url, CITIES, prefix, False, transformers, log_filename)
+                vals = sample_geotiff_for_cities(
+                    exc_label, url, CITIES, "pw", True, transformers, log_filename
+                )
                 for city_name, val in vals.items():
-                    collected_data[city_name][f"{layer_name}_{scenario_name}"] = val
-                log_live(f"{layer_name} {scenario_name} sampled: {vals}", log_filename)
-
-        # Snow exceedances
-        for exc_key, code in EXCEEDANCE_CODES:
-            url = (
-                f"{PPP_BASE}/hourly-data/{REGION}/{cycle}/geotiff/"
-                f"ppp_ndfd_{REGION}_pw{max_accum:02d}{code}_{cycle}f{fhour:03d}.geotiff"
-            )
-            vals = sample_geotiff_for_cities(url, CITIES, "pw", True, transformers, log_filename)
-            for city_name, val in vals.items():
-                collected_data[city_name][f"snow_exceed_{exc_key}"] = val
-            log_live(f"snow exceed {exc_key} sampled: {vals}", log_filename)
+                    collected_data[city_name][f"snow_exceed_{exc_key}"] = val
 
         end_time = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S")
         current_datetime_display = start_time
 
+        log_live("STEP START: assembling A2:AD2 rows for all cities", log_filename)
         rows_by_city: dict[str, list[Any]] = {}
         for city in CITIES:
             c_data = collected_data[city["city_name"]]
@@ -389,20 +426,25 @@ def main(dry_run: bool = False) -> None:
                 start_time,
                 end_time,
             ]
+        log_live("STEP DONE: rows assembled", log_filename)
 
         if dry_run:
             for sheet_name, row in rows_by_city.items():
                 log_live(f"[DRY RUN] {sheet_name}: {row}", log_filename)
         else:
+            log_live("STEP START: authenticating Google Sheets client", log_filename)
             creds = Credentials.from_service_account_file("credentials.json", scopes=GOOGLE_SCOPES)
             client = gspread.authorize(creds)
-            spreadsheet = client.open_by_url(SPREADSHEET_URL)
+            spreadsheet = client.open_by_key(WINTER_CHECK_SHEET_ID)
 
             for city in CITIES:
-                sheet = spreadsheet.worksheet(city["sheet_name"])
-                update_google_sheet(sheet, rows_by_city[city["sheet_name"]])
-                log_live(f"Updated Google Sheet for {city['city_name']}", log_filename)
+                sheet_name = city["sheet_name"]
+                log_live(f"STEP START: updating Google Sheet tab {sheet_name}", log_filename)
+                sheet = spreadsheet.worksheet(sheet_name)
+                update_google_sheet(sheet, rows_by_city[sheet_name])
+                log_live(f"STEP DONE: updated Google Sheet tab {sheet_name}", log_filename)
 
+            log_live("STEP START: triggering Apps Script webhook", log_filename)
             call_webhook_async(log_filename)
 
         log_live(f"Script processing ended at: {end_time}", log_filename)
