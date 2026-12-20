@@ -161,19 +161,22 @@ def main():
     # WEBHOOK
     # -----------------------------
     
-    url = "https://script.google.com/macros/s/AKfycbzw8urLAI5RJNHsixvaQfRwKe-LBD2OwhXZJh8QBZkcPBZ8Y__5tcE6M7fnywm3N5NsMg/exec"
+    url = os.environ.get("THREAT_WEBHOOK_URL")
     
+    if not url:
+        print("🚨 Error: THREAT_WEBHOOK_URL environment variable is not set.")
+        return
+
     payload = {"functionName": "Check_Threat_Map_Log"}
     
     try:
         response = requests.post(url, json=payload)
-    
         print(f"📡 Webhook Status Code: {response.status_code}")
     
         try:
             print("📡 Webhook Response JSON:")
             print(response.json())
-        except:
+        except Exception:
             print("📡 Webhook Raw Response:")
             print(response.text)
     
