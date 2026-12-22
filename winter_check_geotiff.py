@@ -143,31 +143,56 @@ def call_webhook_async(log_filename: str | None = None) -> None:
         return
 
     payload = {"functionName": "checkAndNotify"}
+    t0 = time.monotonic()
 
-    def _send() -> None:
+    def _log(msg: str) -> None:
+        if log_filename:
+            log_live(msg, log_filename)
+        else:
+            print(msg)
+
+    try:
+        # Apps Script /exec returns a 302 redirect to script.googleusercontent.com;
+        # requests follows it on POST, and checkAndNotify can take tens of seconds.
+        resp = requests.post(
+            WEBHOOK_URL,
+            json=payload,
+            headers={"User-Agent": USER_AGENT},
+            timeout=240,
+            allow_redirects=True,
+        )
+        elapsed = time.monotonic() - t0
+        _log(f"Webhook HTTP {resp.status_code} in {elapsed:.1f}s")
+
+        content_type = resp.headers.get("Content-Type", "")
+        resp.raise_for_status()
+
         try:
-            requests.post(
-                WEBHOOK_URL,
-                json=payload,
-                headers={"User-Agent": USER_AGENT},
-                timeout=15,
-            )
-        except requests.exceptions.ReadTimeout:
-            pass
-        except Exception as e:
-            msg = f"Webhook request failed: {e}"
-            if log_filename:
-                log_live(msg, log_filename)
-            else:
-                print(msg)
+            data = resp.json()
+        except ValueError:
+            _log(f"Webhook returned non-JSON ({content_type}): {resp.text[:500]}")
+            return
 
-    t = threading.Thread(target=_send)
-    t.start()
-    t.join(timeout=5)
-    if log_filename:
-        log_live("Webhook triggered", log_filename)
-    else:
-        print("Webhook triggered")
+        status = data.get("status", "unknown")
+        message = data.get("message", "")
+        _log(f"Webhook status={status} message={message!r}")
+
+        gas_logs = data.get("logs") or []
+        if gas_logs:
+            for line in gas_logs:
+                _log(f"[GAS] {line}")
+        else:
+            _log("[GAS] (no logs returned)")
+
+        if status != "success":
+            _log(f"Webhook error payload: {data}")
+
+    except requests.exceptions.Timeout:
+        elapsed = time.monotonic() - t0
+        _log(f"Webhook timed out after {elapsed:.1f}s (checkAndNotify may still be running in GAS)")
+    except Exception as e:
+        elapsed = time.monotonic() - t0
+        _log(f"Webhook request failed after {elapsed:.1f}s: {e}")
 
 
 # -----------------------------
