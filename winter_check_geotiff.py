@@ -50,8 +50,7 @@ CITIES = [
     {"city_name": "Conneaut", "sheet_name": "Conneaut", "lat": 41.87034773138806, "lon": -80.60000448519963},
     {"city_name": "Shaler", "sheet_name": "Shaler", "lat": 40.55063216615317, "lon": -79.97748935140683},
     {"city_name": "Austintown", "sheet_name": "Austintown", "lat": 41.09072620312663, "lon": -80.76744510196711},
-    #{"city_name": "Haymarket", "sheet_name": "Haymarket", "lat": 38.86799243156408, "lon": -77.66374799739877},
-    {"city_name": "Haymarket", "sheet_name": "Haymarket", "lat": 46.55906012796433, "lon": -91.34973761921904},
+    {"city_name": "Haymarket", "sheet_name": "Haymarket", "lat": 38.86799243156408, "lon": -77.66374799739877},
 ]
 
 SCENARIOS = [
